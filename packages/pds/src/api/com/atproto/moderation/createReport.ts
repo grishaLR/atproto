@@ -3,7 +3,11 @@ import { Server } from '@atproto/xrpc-server'
 import { AuthScope } from '../../../../auth-scope'
 import { AppContext } from '../../../../context'
 import { com } from '../../../../lexicons/index.js'
-import { computeProxyTo, parseProxyInfo } from '../../../../pipethrough'
+import {
+  computeProxyTo,
+  parseProxyInfo,
+  stripFragment,
+} from '../../../../pipethrough'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(com.atproto.moderation.createReport, {
@@ -24,7 +28,7 @@ export default function (server: Server, ctx: AppContext) {
 
       const { headers } = await ctx.serviceAuthHeaders(
         auth.credentials.did,
-        aud,
+        stripFragment(aud),
         com.atproto.moderation.createReport.$lxm,
       )
 
