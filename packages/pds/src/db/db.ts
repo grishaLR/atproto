@@ -18,6 +18,8 @@ const DEFAULT_PRAGMAS: Record<string, string> = {
   // strict: 'ON', // @TODO strictness should live on table defs instead
   synchronous: 'NORMAL', // safe with WAL mode, faster than FULL
   cache_size: '-20000', // 20MB page cache (default is ~2MB)
+  mmap_size: '134217728', // 128MB memory-mapped I/O — avoids syscall overhead on reads
+  temp_store: 'MEMORY', // temp tables/indexes in RAM instead of disk
 }
 
 export class Database<Schema> {
