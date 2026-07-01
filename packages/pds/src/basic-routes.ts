@@ -3,7 +3,6 @@ import path from 'node:path'
 import { Router } from 'express'
 import { sql } from 'kysely'
 import { AppContext } from './context'
-import { getMetrics, getContentType } from './metrics'
 
 const startedAt = Date.now()
 const banner = fs.readFileSync(path.join(__dirname, '..', 'banner.txt'), 'utf-8')
@@ -65,17 +64,6 @@ export const createRouter = (ctx: AppContext): Router => {
       ...(diskUsagePercent !== null && { diskUsagePercent }),
       ...(accountCount !== null && { accountCount }),
     })
-  })
-
-  router.get('/metrics', async function (req, res) {
-    try {
-      const metrics = await getMetrics()
-      res.set('Content-Type', getContentType())
-      res.send(metrics)
-    } catch (err) {
-      req.log.error({ err }, 'failed to collect metrics')
-      res.status(500).send('Error collecting metrics')
-    }
   })
 
   return router
