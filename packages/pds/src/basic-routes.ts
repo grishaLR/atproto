@@ -1,12 +1,11 @@
 import fs from 'node:fs'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Router } from 'express'
 import { sql } from 'kysely'
 import type { AppContext } from './context.js'
 import type { SpacesMigrationSummary } from './spaces-migration/progress.js'
 
-const startedAt = Date.now()
+// protoimsg landing page, kept in a file so its backslashes survive as-is
 const banner = fs.readFileSync(
   fileURLToPath(new URL('../banner.txt', import.meta.url)),
   'utf-8',
@@ -42,37 +41,7 @@ export const createRouter = (ctx: AppContext): Router => {
       return
     }
     const publisher = ctx.spacesMigration.publisher.state
-    const uptimeSeconds = Math.floor((Date.now() - startedAt) / 1000)
-
-    let diskUsagePercent: number | null = null
-    try {
-      // Disk usage of the data volume holding the account DB
-      const stat = fs.statfsSync(path.dirname(ctx.cfg.db.accountDbLoc))
-      const totalBytes = stat.bsize * stat.blocks
-      const freeBytes = stat.bsize * stat.bavail
-      diskUsagePercent =
-        Math.round(((totalBytes - freeBytes) / totalBytes) * 1000) / 10
-    } catch {
-      // statfs not available on all platforms
-    }
-
-    let accountCount: number | null = null
-    try {
-      const result = await sql<{
-        cnt: number
-      }>`select count(*) as cnt from account`.execute(ctx.accountManager.db.db)
-      accountCount = result.rows[0]?.cnt ?? null
-    } catch {
-      // table may not exist yet
-    }
-
-    res.send({
-      version,
-      uptimeSeconds,
-      ...(diskUsagePercent !== null && { diskUsagePercent }),
-      ...(accountCount !== null && { accountCount }),
-      spacesMigration: { publisher, ...summary },
-    })
+    res.send({ version, spacesMigration: { publisher, ...summary } })
   })
 
   return router
