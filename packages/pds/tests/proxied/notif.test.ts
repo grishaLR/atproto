@@ -1,52 +1,45 @@
-import { once } from 'node:events'
-import http from 'node:http'
-import { AddressInfo } from 'node:net'
-import express from 'express'
-import { AtpAgent } from '@atproto/api'
-import { SeedClient, TestNetworkNoAppView } from '@atproto/dev-env'
+import { describe, expect } from 'vitest'
 import { createServer, verifyJwt } from '@atproto/xrpc-server'
 import { app } from '../../src/lexicons/index.js'
-import usersSeed from '../seeds/users'
+import { noAppViewTestWithSeed } from '../_fixtures.js'
+import { startServer } from '../_util.js'
+import usersSeed from '../seeds/users.js'
+
+const it = noAppViewTestWithSeed(usersSeed)
+  // A mock notif service, which records the last request it got in `spy`
+  .extend('notifServer', { scope: 'file' }, async ({}, { onCleanup }) => {
+    const spy: { current: unknown } = { current: null }
+    const notifServer = await createMockNotifService(spy)
+    onCleanup(() => notifServer[Symbol.asyncDispose]())
+    return { port: notifServer.port, spy }
+  })
+  .extend(
+    'notifDid',
+    { scope: 'file' },
+    async ({ network, sc, notifServer }) => {
+      const plc = network.plc.getClient()
+      // piggybacking existing plc did, turn it into a notif service
+      const notifDid = sc.dids.dan
+      await plc.updateData(notifDid, network.pds.ctx.plcRotationKey, (x) => {
+        x.services['bsky_notif'] = {
+          type: 'BskyNotificationService',
+          endpoint: `http://localhost:${notifServer.port}`,
+        }
+        return x
+      })
+      await network.pds.ctx.idResolver.did.resolve(notifDid, true)
+      return notifDid
+    },
+  )
 
 describe('notif service proxy', () => {
-  let network: TestNetworkNoAppView
-  let notifServer: http.Server
-  let notifDid: string
-  let agent: AtpAgent
-  let sc: SeedClient
-  const spy: { current: unknown } = { current: null }
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'proxy_notifs',
-    })
-    network.pds.server.app.get
-    const plc = network.plc.getClient()
-    agent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await usersSeed(sc)
-    await network.processAll()
-    // piggybacking existing plc did, turn it into a notif service
-    notifServer = await createMockNotifService(spy)
-    notifDid = sc.dids.dan
-    await plc.updateData(notifDid, network.pds.ctx.plcRotationKey, (x) => {
-      const addr = notifServer.address() as AddressInfo
-      x.services['bsky_notif'] = {
-        type: 'BskyNotificationService',
-        endpoint: `http://localhost:${addr.port}`,
-      }
-      return x
-    })
-    await network.pds.ctx.idResolver.did.resolve(notifDid, true)
-  })
-
-  afterAll(async () => {
-    await network.close()
-    notifServer.close()
-    await once(notifServer, 'close')
-  })
-
-  it('proxies to notif service.', async () => {
+  it('proxies registerPush to notif service.', async ({
+    network,
+    sc,
+    notifServer: { spy },
+    notifDid,
+  }) => {
+    const agent = network.pds.getAgent()
     await agent.api.app.bsky.notification.registerPush(
       {
         serviceDid: notifDid,
@@ -77,6 +70,44 @@ describe('notif service proxy', () => {
     )
     expect(auth.iss).toEqual(sc.dids.bob)
   })
+
+  it('proxies unregisterPush to notif service.', async ({
+    network,
+    sc,
+    notifServer: { spy },
+    notifDid,
+  }) => {
+    const agent = network.pds.getAgent()
+    await agent.api.app.bsky.notification.unregisterPush(
+      {
+        serviceDid: notifDid,
+        token: 'tok1',
+        platform: 'web',
+        appId: 'app1',
+      },
+      {
+        headers: sc.getHeaders(sc.dids.bob),
+        encoding: 'application/json',
+      },
+    )
+    expect(spy.current?.['input']).toEqual({
+      serviceDid: notifDid,
+      token: 'tok1',
+      platform: 'web',
+      appId: 'app1',
+    })
+
+    const auth = await verifyJwt(
+      spy.current?.['jwt'] as string,
+      notifDid,
+      'app.bsky.notification.unregisterPush',
+      async (did) => {
+        const keypair = await network.pds.ctx.actorStore.keypair(did)
+        return keypair.did()
+      },
+    )
+    expect(auth.iss).toEqual(sc.dids.bob)
+  })
 })
 
 async function createMockNotifService(ref: { current: unknown }) {
@@ -87,7 +118,11 @@ async function createMockNotifService(ref: { current: unknown }) {
       jwt: req.headers.authorization?.replace('Bearer ', ''),
     }
   })
-  const server = express().use(svc.router).listen()
-  await once(server, 'listening')
-  return server
+  svc.add(app.bsky.notification.unregisterPush, ({ input, req }) => {
+    ref.current = {
+      input: input.body,
+      jwt: req.headers.authorization?.replace('Bearer ', ''),
+    }
+  })
+  return startServer(svc.router)
 }

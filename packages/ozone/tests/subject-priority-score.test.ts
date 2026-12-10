@@ -1,26 +1,15 @@
-import {
-  ModeratorClient,
-  SeedClient,
-  TestNetwork,
-  basicSeed,
-} from '@atproto/dev-env'
-import { REASONSPAM } from '../dist/lexicon/types/com/atproto/moderation/defs'
+import { describe, expect } from 'vitest'
+import { ComAtprotoModerationDefs } from '@atproto/api'
+import { postsTest } from './_fixtures.js'
 
-describe('moderation', () => {
-  let network: TestNetwork
-  let sc: SeedClient
-  let modClient: ModeratorClient
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'ozone_priority_score',
-    })
-    sc = network.getSeedClient()
-    modClient = network.ozone.getModClient()
-    await basicSeed(sc)
+// The tests read the reports through the subject statuses only.
+const it = postsTest.extend(
+  'reports',
+  { scope: 'file', auto: true },
+  async ({ network, sc }) => {
     await Promise.all([
       sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         subject: {
           $type: 'com.atproto.admin.defs#repoRef',
           did: sc.dids.bob,
@@ -28,7 +17,7 @@ describe('moderation', () => {
         reportedBy: sc.dids.carol,
       }),
       sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         subject: {
           $type: 'com.atproto.admin.defs#repoRef',
           did: sc.dids.alice,
@@ -36,7 +25,7 @@ describe('moderation', () => {
         reportedBy: sc.dids.carol,
       }),
       sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         subject: {
           $type: 'com.atproto.repo.strongRef',
           uri: sc.posts[sc.dids.bob][0].ref.uriStr,
@@ -46,13 +35,12 @@ describe('moderation', () => {
       }),
     ])
     await network.processAll()
-  })
+  },
+)
 
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('allows setting a priority score.', async () => {
+describe('moderation', () => {
+  it('allows setting a priority score.', async ({ network }) => {
+    const modClient = network.ozone.getModClient()
     const { subjectStatuses: before } = await modClient.queryStatuses({})
     await Promise.all([
       modClient.emitEvent({
@@ -82,7 +70,8 @@ describe('moderation', () => {
     expect(after[1].subject).toMatchObject(before[before.length - 2].subject)
   })
 
-  it('allows setting a priority score.', async () => {
+  it('allows setting a priority score.', async ({ network }) => {
+    const modClient = network.ozone.getModClient()
     const { subjectStatuses } = await modClient.queryStatuses({
       minPriorityScore: 6,
       sortDirection: 'desc',

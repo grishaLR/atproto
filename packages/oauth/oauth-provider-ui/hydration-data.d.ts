@@ -1,14 +1,19 @@
 import type {
   Account,
-  ActiveDeviceSession,
   CustomizationData,
   Session,
 } from '@atproto/oauth-provider-api'
-import type { LexiconPermissionSet } from '@atproto/oauth-scopes'
+import type { LexiconPermissionSet, LexiconSpace } from '@atproto/oauth-scopes'
 import type { OAuthClientMetadata, OAuthPromptMode } from '@atproto/oauth-types'
 
 export type PermissionSet = LexiconPermissionSet
 export type PermissionSets = Record<string, undefined | PermissionSet>
+
+export type Space = LexiconSpace
+export type Spaces = Record<string, undefined | Space>
+
+/** Verified handles keyed by space-authority DID. */
+export type SpaceHandles = Record<string, undefined | string>
 
 export type AuthorizeData = {
   requestUri: string
@@ -18,12 +23,14 @@ export type AuthorizeData = {
   clientTrusted: boolean
   clientFirstParty: boolean
 
-  selectedSub?: Account['sub']
+  selectedDid?: Account['did']
   scope?: string
   loginHint?: string
   uiLocales?: string
   promptMode?: OAuthPromptMode
   permissionSets: PermissionSets
+  spaces: Spaces
+  spaceHandles: SpaceHandles
 }
 
 export type ErrorData = {
@@ -34,7 +41,7 @@ export type ErrorData = {
 export type HydrationData = {
   'account-page': {
     __customizationData: CustomizationData
-    __deviceSessions: readonly ActiveDeviceSession[]
+    __deviceSessions: readonly Session[]
   }
 
   /**
@@ -50,6 +57,8 @@ export type HydrationData = {
    */
   'error-page': {
     __customizationData: CustomizationData
+    /** The HTTP status code the error page was served with */
+    __errorStatus: number
     __errorData: ErrorData
   }
   /**

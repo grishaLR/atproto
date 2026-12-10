@@ -1,29 +1,20 @@
-import { AtpAgent, ids } from '@atproto/api'
-import { SeedClient, TestNetwork, basicSeed } from '@atproto/dev-env'
+import { describe, expect } from 'vitest'
+import { ids } from '@atproto/api'
+import { usersTest } from '../_fixtures.js'
+
+const it = usersTest
 
 describe('profile views w/ debug field', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_profile_debug',
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-  })
-
-  afterEach(() => {
+  it.beforeEach(({ network }) => network.processAll())
+  it.afterEach(({ network }) => {
     network.bsky.ctx.cfg.debugFieldAllowedDids.clear()
   })
 
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it(`does not include debug field for unauthed requests`, async () => {
+  it(`does not include debug field for unauthed requests`, async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.bsky.getAgent()
     network.bsky.ctx.cfg.debugFieldAllowedDids.add(sc.dids.bob)
 
     const { data: profile } = await agent.api.app.bsky.actor.getProfile({
@@ -33,7 +24,8 @@ describe('profile views w/ debug field', () => {
     expect(profile.debug).not.toBeDefined()
   })
 
-  it(`includes debug field for configured user`, async () => {
+  it(`includes debug field for configured user`, async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     network.bsky.ctx.cfg.debugFieldAllowedDids.add(sc.dids.bob)
 
     const { data: profile } = await agent.api.app.bsky.actor.getProfile(
@@ -50,7 +42,8 @@ describe('profile views w/ debug field', () => {
     expect(typeof profile.debug).toBe('object')
   })
 
-  it(`doesn't include debug field for other users`, async () => {
+  it(`doesn't include debug field for other users`, async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     network.bsky.ctx.cfg.debugFieldAllowedDids.add(sc.dids.carol)
 
     const { data: profile } = await agent.api.app.bsky.actor.getProfile(

@@ -1,10 +1,10 @@
-import { describe, expect, expectTypeOf, it } from 'vitest'
-import { UnknownString } from '@atproto/lex-schema'
+import { describe, expect, expectTypeOf, it, test } from 'vitest'
+import type { UnknownString } from '@atproto/lex-schema'
 import * as com from './lexicons/com.js'
 
 describe('com.example.stringLength', () => {
   describe('valid cases', () => {
-    for (const string of [
+    test.each([
       'ab',
       'abc',
       'abcd',
@@ -12,22 +12,19 @@ describe('com.example.stringLength', () => {
       'a\u0301', // 'a' + combining acute accent (1 + 2 bytes = 3 bytes)
       'aé', // 'a' (1 byte) + 'é' (2 bytes) = 3 bytes
       '一', // CJK character (3 bytes)
-      '\uD83D', // Unpaired high surrogate (3 bytes)
       'éé', // 'é' + 'é' (2 + 2 bytes = 4 bytes)
       'aaé', // 1 + 1 + 2 = 4 bytes
       '👋', // 4 bytes
-    ]) {
-      it(`accepts valid ${JSON.stringify(string)}`, () => {
-        com.example.stringLength.$parse({
-          $type: 'com.example.stringLength',
-          string,
-        })
+    ])('accepts %j', (string) => {
+      com.example.stringLength.$parse({
+        $type: 'com.example.stringLength',
+        string,
       })
-    }
+    })
   })
 
   describe('invalid cases', () => {
-    for (const { string, error } of [
+    test.each([
       { string: '', error: 'string too small (minimum 2, got 0) at $.string' },
       {
         string: 'a',
@@ -42,8 +39,12 @@ describe('com.example.stringLength', () => {
         error: 'string too big (maximum 4, got 5) at $.string',
       },
       {
-        string: '\uD83D\uD83D', // Two unpaired high surrogates (3 * 2 = 6 bytes)
-        error: 'string too big (maximum 4, got 6) at $.string',
+        string: '\uD83D', // Unpaired high surrogate (no UTF-8 encoding)
+        error: 'String contains a lone surrogate at $.string',
+      },
+      {
+        string: '\uD83D\uD83D', // Two unpaired high surrogates
+        error: 'String contains a lone surrogate at $.string',
       },
       {
         string: 'ééé', // 2 + 2 + 2 bytes = 6 bytes
@@ -61,22 +62,20 @@ describe('com.example.stringLength', () => {
         string: '👨‍👩‍👧‍👧', // 4 emojis × 4 bytes + 3 ZWJs × 3 bytes = 25 bytes
         error: 'string too big (maximum 4, got 25) at $.string',
       },
-    ]) {
-      it(`rejects invalid ${JSON.stringify(string)}`, () => {
-        expect(() =>
-          com.example.stringLength.$parse({
-            $type: 'com.example.stringLength',
-            string,
-          }),
-        ).toThrow(error)
-      })
-    }
+    ])('rejects $string', ({ string, error }) => {
+      expect(() =>
+        com.example.stringLength.$parse({
+          $type: 'com.example.stringLength',
+          string,
+        }),
+      ).toThrow(error)
+    })
   })
 })
 
 describe('com.example.stringLengthNoMinLength', () => {
   describe('valid cases', () => {
-    for (const string of [
+    test.each([
       // Shorter than two UTF8 characters
       '',
       'a',
@@ -87,23 +86,20 @@ describe('com.example.stringLengthNoMinLength', () => {
       'aé', // 'a' (1 byte) + 'é' (2 bytes) = 3 bytes
       'abc',
       '一', // CJK character (3 bytes)
-      '\uD83D', // Unpaired high surrogate (3 bytes)
       'abcd',
       'éé', // 'é' + 'é' (2 + 2 bytes = 4 bytes)
       'aaé', // 1 + 1 + 2 = 4 bytes
       '👋', // 4 bytes
-    ]) {
-      it(`accepts valid ${JSON.stringify(string)}`, () => {
-        com.example.stringLengthNoMinLength.$parse({
-          $type: 'com.example.stringLengthNoMinLength',
-          string,
-        })
+    ])('accepts %j', (string) => {
+      com.example.stringLengthNoMinLength.$parse({
+        $type: 'com.example.stringLengthNoMinLength',
+        string,
       })
-    }
+    })
   })
 
   describe('invalid cases', () => {
-    for (const { string, error } of [
+    test.each([
       {
         string: 'abcde',
         error: 'string too big (maximum 4, got 5) at $.string',
@@ -113,8 +109,12 @@ describe('com.example.stringLengthNoMinLength', () => {
         error: 'string too big (maximum 4, got 5) at $.string',
       },
       {
-        string: '\uD83D\uD83D', // Two unpaired high surrogates (3 * 2 = 6 bytes)
-        error: 'string too big (maximum 4, got 6) at $.string',
+        string: '\uD83D', // Unpaired high surrogate (no UTF-8 encoding)
+        error: 'String contains a lone surrogate at $.string',
+      },
+      {
+        string: '\uD83D\uD83D', // Two unpaired high surrogates
+        error: 'String contains a lone surrogate at $.string',
       },
       {
         string: 'ééé', // 2 + 2 + 2 bytes = 6 bytes
@@ -132,16 +132,14 @@ describe('com.example.stringLengthNoMinLength', () => {
         string: '👨‍👩‍👧‍👧', // 4 emojis × 4 bytes + 3 ZWJs × 3 bytes = 25 bytes
         error: 'string too big (maximum 4, got 25) at $.string',
       },
-    ]) {
-      it(`rejects invalid ${JSON.stringify(string)}`, () => {
-        expect(() =>
-          com.example.stringLengthNoMinLength.$parse({
-            $type: 'com.example.stringLengthNoMinLength',
-            string,
-          }),
-        ).toThrow(error)
-      })
-    }
+    ])('rejects $string', ({ string, error }) => {
+      expect(() =>
+        com.example.stringLengthNoMinLength.$parse({
+          $type: 'com.example.stringLengthNoMinLength',
+          string,
+        }),
+      ).toThrow(error)
+    })
   })
 })
 
@@ -171,7 +169,7 @@ describe('com.example.stringKnownValues', () => {
 
 describe('com.example.stringLengthGrapheme', () => {
   describe('valid cases', () => {
-    for (const string of [
+    test.each([
       'ab',
       'a\u0301b', // 'áb' with combining accent
       'a\u0301b\u0301', // 'áb́'
@@ -179,18 +177,16 @@ describe('com.example.stringLengthGrapheme', () => {
       '12👨‍👩‍👧‍👧',
       'abcd',
       'a\u0301b\u0301c\u0301d\u0301', // 'áb́ćd́'
-    ]) {
-      it(`accepts valid ${JSON.stringify(string)}`, () => {
-        com.example.stringLengthGrapheme.$parse({
-          $type: 'com.example.stringLengthGrapheme',
-          string,
-        })
+    ])('accepts %j', (string) => {
+      com.example.stringLengthGrapheme.$parse({
+        $type: 'com.example.stringLengthGrapheme',
+        string,
       })
-    }
+    })
   })
 
   describe('invalid cases', () => {
-    for (const { string, error } of [
+    test.each([
       // Shorter than two graphemes
       {
         string: '',
@@ -233,16 +229,14 @@ describe('com.example.stringLengthGrapheme', () => {
         string: 'ab😀de',
         error: 'grapheme too big (maximum 4, got 5) at $.string',
       },
-    ]) {
-      it(`rejects invalid ${JSON.stringify(string)}`, () => {
-        expect(() =>
-          com.example.stringLengthGrapheme.$parse({
-            $type: 'com.example.stringLengthGrapheme',
-            string,
-          }),
-        ).toThrow(error)
-      })
-    }
+    ])('rejects $string', ({ string, error }) => {
+      expect(() =>
+        com.example.stringLengthGrapheme.$parse({
+          $type: 'com.example.stringLengthGrapheme',
+          string,
+        }),
+      ).toThrow(error)
+    })
   })
 })
 
@@ -275,24 +269,25 @@ describe('com.example.stringConst', () => {
   })
 })
 describe('com.example.datetime', () => {
-  it('Applies datetime formatting constraint', () => {
-    for (const datetime of [
-      '2022-12-12T00:50:36.809Z',
-      '2022-12-12T00:50:36Z',
-      '2022-12-12T00:50:36.8Z',
-      '2022-12-12T00:50:36.80Z',
-      '2022-12-12T00:50:36+00:00',
-      '2022-12-12T00:50:36.8+00:00',
-      '2022-12-11T19:50:36-05:00',
-      '2022-12-11T19:50:36.8-05:00',
-      '2022-12-11T19:50:36.80-05:00',
-      '2022-12-11T19:50:36.809-05:00',
-    ]) {
-      com.example.datetime.$parse({
-        $type: 'com.example.datetime',
-        datetime,
-      })
-    }
+  test.each([
+    '2022-12-12T00:50:36.809Z',
+    '2022-12-12T00:50:36Z',
+    '2022-12-12T00:50:36.8Z',
+    '2022-12-12T00:50:36.80Z',
+    '2022-12-12T00:50:36+00:00',
+    '2022-12-12T00:50:36.8+00:00',
+    '2022-12-11T19:50:36-05:00',
+    '2022-12-11T19:50:36.8-05:00',
+    '2022-12-11T19:50:36.80-05:00',
+    '2022-12-11T19:50:36.809-05:00',
+  ])('accepts %s', (datetime) => {
+    com.example.datetime.$parse({
+      $type: 'com.example.datetime',
+      datetime,
+    })
+  })
+
+  it('rejects invalid datetimes', () => {
     expect(() =>
       com.example.datetime.$parse({
         $type: 'com.example.datetime',
@@ -302,19 +297,20 @@ describe('com.example.datetime', () => {
   })
 })
 describe('com.example.uri', () => {
-  it('Applies uri formatting constraint', () => {
-    for (const uri of [
-      'https://example.com',
-      'https://example.com/with/path',
-      'https://example.com/with/path?and=query',
-      'at://bsky.social',
-      'did:example:test',
-    ]) {
-      com.example.uri.$parse({
-        $type: 'com.example.uri',
-        uri,
-      })
-    }
+  test.each([
+    'https://example.com',
+    'https://example.com/with/path',
+    'https://example.com/with/path?and=query',
+    'at://bsky.social',
+    'did:example:test',
+  ])('accepts %s', (uri) => {
+    com.example.uri.$parse({
+      $type: 'com.example.uri',
+      uri,
+    })
+  })
+
+  it('rejects invalid uris', () => {
     expect(() =>
       com.example.uri.$parse({
         $type: 'com.example.uri',

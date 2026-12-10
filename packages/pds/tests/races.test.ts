@@ -1,55 +1,49 @@
-import { AtpAgent } from '@atproto/api'
+import { describe, expect } from 'vitest'
 import { wait } from '@atproto/common'
-import { Keypair } from '@atproto/crypto'
-import { TestNetworkNoAppView } from '@atproto/dev-env'
 import { readCarWithRoot, verifyRepo } from '@atproto/repo'
-import { DidString } from '@atproto/syntax'
-import { AppContext } from '../src/context'
-import { PreparedCreate, prepareCreate } from '../src/repo'
+import type { DidString } from '@atproto/syntax'
+import type { AppContext } from '../src/context.js'
+import { type PreparedCreate, prepareCreate } from '../src/repo/index.js'
+import { noAppViewTest } from './_fixtures.js'
 
-describe('races', () => {
-  let network: TestNetworkNoAppView
-  let ctx: AppContext
-  let agent: AtpAgent
-  let did: DidString
-  let signingKey: Keypair
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'races',
-    })
-    // @ts-expect-error Error due to circular dependency with the dev-env package
-    ctx = network.pds.ctx
-    agent = network.pds.getAgent()
+const it = noAppViewTest.extend(
+  'alice',
+  { scope: 'file' },
+  async ({ network }) => {
+    const agent = network.pds.getAgent()
     await agent.createAccount({
       email: 'alice@test.com',
       handle: 'alice.test',
       password: 'alice-pass',
     })
-    did = agent.accountDid
-    signingKey = await network.pds.ctx.actorStore.keypair(did)
+    const did = agent.accountDid
+    const signingKey = await network.pds.ctx.actorStore.keypair(did)
+    return { agent, did, signingKey }
+  },
+)
+
+const processCommitWithWait = async (
+  ctx: AppContext,
+  did: DidString,
+  write: PreparedCreate,
+  waitMs: number,
+) => {
+  const now = new Date().toISOString()
+  return ctx.actorStore.transact(did, async (store) => {
+    const commitData = await store.repo.formatCommit([write])
+    await store.repo.storage.applyCommit(commitData)
+    await wait(waitMs)
+    await store.repo.indexWrites([write], now)
+    return write
   })
+}
 
-  afterAll(async () => {
-    await network.close()
-  })
-
-  const processCommitWithWait = async (
-    did: string,
-    write: PreparedCreate,
-    waitMs: number,
-  ) => {
-    const now = new Date().toISOString()
-    return ctx.actorStore.transact(did, async (store) => {
-      const commitData = await store.repo.formatCommit([write])
-      await store.repo.storage.applyCommit(commitData)
-      await wait(waitMs)
-      await store.repo.indexWrites([write], now)
-      return write
-    })
-  }
-
-  it('handles races in record routes', async () => {
+describe('races', () => {
+  it('handles races in record routes', async ({
+    network,
+    alice: { agent, did, signingKey },
+  }) => {
+    const ctx = network.pds.ctx
     const write = await prepareCreate({
       did,
       collection: 'app.bsky.feed.post',
@@ -60,7 +54,7 @@ describe('races', () => {
       validate: true,
     })
 
-    const processPromise = processCommitWithWait(did, write, 500)
+    const processPromise = processCommitWithWait(ctx, did, write, 500)
 
     const createdPost = await agent.api.app.bsky.feed.post.create(
       { repo: did },

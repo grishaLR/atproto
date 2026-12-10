@@ -1,30 +1,50 @@
 import * as plc from '@did-plc/lib'
 import { isEmailValid } from '@hapi/address'
 import { isDisposableEmail } from 'disposable-email-domains-js'
-import { DidDocument, MINUTE, check } from '@atproto/common'
-import { ExportableKeypair, Keypair, Secp256k1Keypair } from '@atproto/crypto'
-import { AtprotoData, ensureAtpDocument } from '@atproto/identity'
-import { DidString } from '@atproto/syntax'
+import { MINUTE, check } from '@atproto/common'
+import {
+  type ExportableKeypair,
+  type Keypair,
+  P256Keypair,
+  Secp256k1Keypair,
+  parseDidKey,
+} from '@atproto/crypto'
+import { type AtprotoData, ensureAtpDocument } from '@atproto/identity'
+import type { DidString } from '@atproto/syntax'
 import {
   AuthRequiredError,
   InvalidRequestError,
-  Server,
+  type MethodAuthVerifier,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AccountStatus } from '../../../../account-manager/account-manager'
-import { NEW_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt'
-import { AppContext } from '../../../../context'
-import { baseNormalizeAndValidate } from '../../../../handle'
+import { NEW_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt.js'
+import type {
+  EntrywayServiceOutput,
+  UnauthenticatedOutput,
+  UserServiceAuthOutput,
+} from '../../../../auth-output.js'
+import type { AppContext } from '../../../../context.js'
+import { events } from '../../../../events.js'
+import { baseNormalizeAndValidate } from '../../../../handle/index.js'
 import { com } from '../../../../lexicons/index.js'
-import { syncEvtDataFromCommit } from '../../../../sequencer'
-import { safeResolveDidDoc } from './util'
+import { safeResolveDidDoc } from './util.js'
 
 export default function (server: Server, ctx: AppContext) {
+  // Behind an entryway, only the entryway calls createAccount, and user service
+  // auth cannot verify its token: that reads the issuer's key from its DID
+  // document, and the entryway's did:web does not resolve.
+  const auth: MethodAuthVerifier<
+    EntrywayServiceOutput | UserServiceAuthOutput | UnauthenticatedOutput
+  > = ctx.cfg.entryway
+    ? ctx.authVerifier.entrywayServiceOptional
+    : ctx.authVerifier.userServiceAuthOptional
+
   server.add(com.atproto.server.createAccount, {
     rateLimit: {
       durationMs: 5 * MINUTE,
       points: 100,
     },
-    auth: ctx.authVerifier.userServiceAuthOptional,
+    auth,
     handler: async ({
       input,
       auth,
@@ -33,7 +53,10 @@ export default function (server: Server, ctx: AppContext) {
       // @NOTE Until this code and the OAuthStore's `createAccount` are
       // refactored together, any change made here must be reflected over there.
 
-      const requester = auth.credentials?.did ?? null
+      const requester =
+        auth.credentials?.type === 'user_service_auth'
+          ? auth.credentials.did
+          : null
       const {
         did,
         handle,
@@ -41,73 +64,112 @@ export default function (server: Server, ctx: AppContext) {
         password,
         inviteCode,
         signingKey,
+        kemKey,
         plcOp,
+        kemPublished,
         deactivated,
       } = ctx.entrywayClient
         ? await validateInputsForEntrywayPds(ctx, input.body)
         : await validateInputsForLocalPds(ctx, input.body, requester)
 
-      let didDoc: DidDocument | undefined
-      let creds: { accessJwt: string; refreshJwt: string }
-      await ctx.actorStore.create(did, signingKey)
+      await ctx.actorStore.create(did, signingKey, kemKey)
+
       try {
-        const commit = await ctx.actorStore.transact(did, (actorTxn) =>
-          actorTxn.repo.createRepo([]),
-        )
+        const commit = await ctx.actorStore.transact(did, (actorTxn) => {
+          return actorTxn.repo.createRepo([])
+        })
+
+        const canTombstone =
+          // @NOTE IMPORTANT Because the user may be bringing their own did, we
+          // must make sure not to tombstone their did on failure if we didn't
+          // create it here.
+          !ctx.entrywayClient && !input.body.did && !!plcOp
 
         // Generate a real did with PLC
         if (plcOp) {
+          await ctx.plcClient.sendOperation(did, plcOp)
+        }
+
+        try {
+          const didDoc = await safeResolveDidDoc(ctx, did, true)
+
+          const creds = await ctx.accountManager.createAccountAndSession({
+            did,
+            handle,
+            email,
+            password,
+            repoCid: commit.cid,
+            repoRev: commit.rev,
+            inviteCode,
+            deactivated,
+            kemPublished,
+          })
+
           try {
-            await ctx.plcClient.sendOperation(did, plcOp)
+            const sequenceEvt = !deactivated
+            if (sequenceEvt) {
+              await ctx.sequencer.sequenceAccountCreation(did, handle, commit)
+            }
+
+            try {
+              await ctx.actorStore
+                .clearReservedKeys(did, {
+                  signingKey: signingKey.did(),
+                  kemKey: kemKey.did(),
+                })
+                .catch((err) => {
+                  // @NOTE This is a cleanup operation so we won't fail the whole
+                  // flow if it fails, but we log it just in case
+                  req.log.error(
+                    {
+                      did,
+                      signingKeyDid: signingKey.did(),
+                      kemKeyDid: kemKey.did(),
+                      err,
+                    },
+                    'Failed to clear reserved keys',
+                  )
+                })
+
+              events.accountCreated({
+                source: com.atproto.server.createAccount.$lxm,
+                did,
+                invited: !!inviteCode,
+                deactivated,
+              })
+              events.sessionCreated({
+                source: com.atproto.server.createAccount.$lxm,
+                did,
+              })
+
+              return {
+                encoding: 'application/json' as const,
+                body: {
+                  handle,
+                  did: did,
+                  // @ts-expect-error https://github.com/bluesky-social/atproto/pull/4406
+                  didDoc,
+                  accessJwt: creds.accessJwt,
+                  refreshJwt: creds.refreshJwt,
+                },
+              }
+            } catch (err) {
+              if (sequenceEvt) await ctx.sequencer.sequenceAccountDeletion(did)
+              throw err
+            }
           } catch (err) {
-            req.log.error(
-              { didKey: ctx.plcRotationKey.did(), handle },
-              'failed to create did:plc',
-            )
+            await ctx.accountManager.deleteAccount(did)
             throw err
           }
+        } catch (err) {
+          if (canTombstone) {
+            await ctx.plcClient.tombstone(did, ctx.plcRotationKey)
+          }
+          throw err
         }
-
-        didDoc = await safeResolveDidDoc(ctx, did, true)
-
-        creds = await ctx.accountManager.createAccountAndSession({
-          did,
-          handle,
-          email,
-          password,
-          repoCid: commit.cid,
-          repoRev: commit.rev,
-          inviteCode,
-          deactivated,
-        })
-
-        if (!deactivated) {
-          await ctx.sequencer.sequenceIdentityEvt(did, handle)
-          await ctx.sequencer.sequenceAccountEvt(did, AccountStatus.Active)
-          await ctx.sequencer.sequenceCommit(did, commit)
-          await ctx.sequencer.sequenceSyncEvt(
-            did,
-            syncEvtDataFromCommit(commit),
-          )
-        }
-        await ctx.accountManager.updateRepoRoot(did, commit.cid, commit.rev)
-        await ctx.actorStore.clearReservedKeypair(signingKey.did(), did)
       } catch (err) {
-        // this will only be reached if the actor store _did not_ exist before
         await ctx.actorStore.destroy(did)
         throw err
-      }
-
-      return {
-        encoding: 'application/json' as const,
-        body: {
-          handle,
-          did: did,
-          // @ts-expect-error https://github.com/bluesky-social/atproto/pull/4406
-          didDoc,
-          accessJwt: creds.accessJwt,
-          refreshJwt: creds.refreshJwt,
-        },
       }
     },
   })
@@ -117,9 +179,10 @@ const validateInputsForEntrywayPds = async (
   ctx: AppContext,
   input: com.atproto.server.createAccount.$InputBody,
 ) => {
-  const { did, plcOp } = input
   const handle = baseNormalizeAndValidate(input.handle)
-  if (!did || !input.plcOp) {
+
+  const { did, plcOp } = input
+  if (!did || !plcOp) {
     throw new InvalidRequestError(
       'non-entryway pds requires bringing a DID and plcOp',
     )
@@ -135,7 +198,11 @@ const validateInputsForEntrywayPds = async (
     )
   }
   try {
-    await plc.assureValidOp(plcOp)
+    // @NOTE Validate keys used as reservation paths before looking them up.
+    parseDidKey(plcOp.verificationMethods.atproto)
+    if (plcOp.verificationMethods.atproto_kem !== undefined) {
+      parseDidKey(plcOp.verificationMethods.atproto_kem)
+    }
     await plc.assureValidSig([plcRotationKey], plcOp)
   } catch (err) {
     throw new InvalidRequestError('invalid plc operation', 'IncompatibleDidDoc')
@@ -143,13 +210,9 @@ const validateInputsForEntrywayPds = async (
   const doc = plc.formatDidDoc({ did, ...plcOp })
   const data = ensureAtpDocument(doc)
 
-  let signingKey: ExportableKeypair | undefined
-  if (input.did) {
-    signingKey = await ctx.actorStore.getReservedKeypair(input.did)
-  }
-  if (!signingKey) {
-    signingKey = await ctx.actorStore.getReservedKeypair(data.signingKey)
-  }
+  const signingKey =
+    (await ctx.actorStore.getReservedSigningKeypair(did)) ??
+    (await ctx.actorStore.getReservedSigningKeypair(data.signingKey))
   if (!signingKey) {
     throw new InvalidRequestError('reserved signing key does not exist')
   }
@@ -160,6 +223,20 @@ const validateInputsForEntrywayPds = async (
     signingKey: signingKey.did(),
   })
 
+  // A genesis op that names a KEM key must name one reserved here: a DID doc
+  // must never name a KEM key we do not hold.
+  const opKemKey = plcOp.verificationMethods.atproto_kem
+  let kemKey: ExportableKeypair | undefined
+  if (opKemKey !== undefined) {
+    kemKey = await ctx.actorStore.getReservedKemKeypair(did)
+    if (kemKey?.did() !== opKemKey) {
+      kemKey = await ctx.actorStore.getReservedKemKeypair(opKemKey)
+    }
+    if (kemKey?.did() !== opKemKey) {
+      throw new InvalidRequestError('Unknown KEM key', 'IncorrectKemKey')
+    }
+  }
+
   return {
     did,
     handle,
@@ -167,7 +244,12 @@ const validateInputsForEntrywayPds = async (
     password: undefined,
     inviteCode: undefined,
     signingKey,
+    // Without one in the genesis op, the account gets an unpublished key that
+    // the entryway publishes later
+    kemKey: kemKey ?? (await P256Keypair.create({ exportable: true })),
     plcOp,
+    // In the genesis op, which is sent to PLC before the account is recorded
+    kemPublished: opKemKey !== undefined,
     deactivated: false,
   }
 }
@@ -215,9 +297,14 @@ const validateInputsForLocalPds = async (
   }
 
   // check that the handle and email are available
+  //
+  // `actor_handle_lower_idx` and `account_email_lower_idx` enforce handle and
+  // email uniqueness across taken down and deactivated accounts as well, so we
+  // must check for them when surfacing handle availability.
+  const availability = { includeTakenDown: true, includeDeactivated: true }
   const [handleAccnt, emailAcct] = await Promise.all([
-    ctx.accountManager.getAccount(handle),
-    ctx.accountManager.getAccountByEmail(email),
+    ctx.accountManager.getAccount(handle, availability),
+    ctx.accountManager.getAccountByEmail(email, availability),
   ])
   if (handleAccnt) {
     throw new InvalidRequestError(`Handle already taken: ${handle}`)
@@ -228,6 +315,7 @@ const validateInputsForLocalPds = async (
   // determine the did & any plc ops we need to send
   // if the provided did document is poorly setup, we throw
   const signingKey = await Secp256k1Keypair.create({ exportable: true })
+  const kemKey = await P256Keypair.create({ exportable: true })
 
   let did: DidString
   let plcOp: plc.Operation | null
@@ -242,9 +330,15 @@ const validateInputsForLocalPds = async (
     plcOp = null
     deactivated = true
   } else {
-    const formatted = await formatDidAndPlcOp(ctx, handle, input, signingKey)
+    const formatted = await formatDidAndPlcOp(
+      ctx,
+      handle,
+      input,
+      signingKey,
+      kemKey,
+    )
     did = formatted.did as DidString
-    plcOp = formatted.plcOp
+    plcOp = formatted.op
   }
 
   return {
@@ -254,7 +348,10 @@ const validateInputsForLocalPds = async (
     password,
     inviteCode,
     signingKey,
+    kemKey,
     plcOp,
+    // The genesis op names the KEM key. A brought DID publishes it later.
+    kemPublished: plcOp !== null,
     deactivated,
   }
 }
@@ -264,10 +361,8 @@ const formatDidAndPlcOp = async (
   handle: string,
   input: com.atproto.server.createAccount.$InputBody,
   signingKey: Keypair,
-): Promise<{
-  did: string
-  plcOp: plc.Operation | null
-}> => {
+  kemKey: Keypair,
+) => {
   // if the user is not bringing a DID, then we format a create op for PLC
   const rotationKeys = [ctx.plcRotationKey.did()]
   if (ctx.cfg.identity.recoveryDidKey) {
@@ -276,17 +371,14 @@ const formatDidAndPlcOp = async (
   if (input.recoveryKey) {
     rotationKeys.unshift(input.recoveryKey)
   }
-  const plcCreate = await plc.createOp({
+  return plc.createOp({
     signingKey: signingKey.did(),
+    kemKey: kemKey.did(),
     rotationKeys,
     handle,
     pds: ctx.cfg.service.publicUrl,
     signer: ctx.plcRotationKey,
   })
-  return {
-    did: plcCreate.did,
-    plcOp: plcCreate.op,
-  }
 }
 const validateAtprotoData = (
   data: AtprotoData,

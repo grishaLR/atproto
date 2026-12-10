@@ -1,39 +1,32 @@
-import { AtpAgent, ids } from '@atproto/api'
-import { SeedClient, TestNetwork, basicSeed } from '@atproto/dev-env'
-import { stripViewer } from '../_util'
+import { describe, expect } from 'vitest'
+import { ids } from '@atproto/api'
+import { usersSeed } from '@atproto/dev-env'
+import { networkTestWithSeed } from '../_fixtures.js'
+import { stripViewer } from '../_util.js'
 
-describe('pds user search views', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
+const it = networkTestWithSeed(async (sc) => {
+  await usersSeed(sc)
+  await sc.follow(sc.dids.alice, sc.dids.bob)
+  await sc.follow(sc.dids.alice, sc.dids.carol)
+  await sc.follow(sc.dids.alice, sc.dids.dan)
+  await sc.follow(sc.dids.carol, sc.dids.alice)
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_suggestions',
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-    await network.processAll()
-
-    const suggestions = [
+  await sc.network.bsky.db.db
+    .insertInto('suggested_follow')
+    .values([
       { did: sc.dids.alice, order: 1 },
       { did: sc.dids.bob, order: 2 },
       { did: sc.dids.carol, order: 3 },
       { did: sc.dids.dan, order: 4 },
-    ]
+    ])
+    .execute()
+})
 
-    await network.bsky.db.db
-      .insertInto('suggested_follow')
-      .values(suggestions)
-      .execute()
-  })
+describe('pds user search views', () => {
+  it.beforeEach(({ network }) => network.processAll())
 
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('actor suggestion gives users', async () => {
+  it('actor suggestion gives users', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const result = await agent.api.app.bsky.actor.getSuggestions(
       {},
       {
@@ -52,7 +45,8 @@ describe('pds user search views', () => {
     expect(result.data.actors[1].displayName).toBeUndefined()
   })
 
-  it('does not suggest followed users', async () => {
+  it('does not suggest followed users', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const result = await agent.api.app.bsky.actor.getSuggestions(
       {},
       {
@@ -67,7 +61,11 @@ describe('pds user search views', () => {
     expect(result.data.actors.length).toBe(0)
   })
 
-  it('paginates', async () => {
+  it('paginates and refills after filtering followed and requesting actors', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.bsky.getAgent()
     const result1 = await agent.api.app.bsky.actor.getSuggestions(
       { limit: 2 },
       {
@@ -79,6 +77,7 @@ describe('pds user search views', () => {
     )
     expect(result1.data.actors.length).toBe(1)
     expect(result1.data.actors[0].handle).toEqual('bob.test')
+    expect(result1.data.cursor).toBeDefined()
 
     const result2 = await agent.api.app.bsky.actor.getSuggestions(
       { limit: 2, cursor: result1.data.cursor },
@@ -92,8 +91,11 @@ describe('pds user search views', () => {
     expect(result2.data.actors.length).toBe(1)
     expect(result2.data.actors[0].handle).toEqual('dan.test')
 
-    const result3 = await agent.api.app.bsky.actor.getSuggestions(
-      { limit: 2, cursor: result2.data.cursor },
+    // Two of the three requested actors survive filtering, which is already
+    // half of the limit, so the page is served with a cursor even though
+    // following it yields nothing.
+    const short = await agent.api.app.bsky.actor.getSuggestions(
+      { limit: 3 },
       {
         headers: await network.serviceHeaders(
           sc.dids.carol,
@@ -101,11 +103,36 @@ describe('pds user search views', () => {
         ),
       },
     )
-    expect(result3.data.actors.length).toBe(0)
-    expect(result3.data.cursor).toBeUndefined()
+    expect(short.data.actors).toHaveLength(2)
+    expect(short.data.cursor).toBeDefined()
+
+    const terminal = await agent.api.app.bsky.actor.getSuggestions(
+      { limit: 3, cursor: short.data.cursor },
+      {
+        headers: await network.serviceHeaders(
+          sc.dids.carol,
+          ids.AppBskyActorGetSuggestions,
+        ),
+      },
+    )
+    expect(terminal.data.actors).toHaveLength(0)
+    expect(terminal.data.cursor).toBeUndefined()
+
+    const empty = await agent.api.app.bsky.actor.getSuggestions(
+      { limit: 1 },
+      {
+        headers: await network.serviceHeaders(
+          sc.dids.alice,
+          ids.AppBskyActorGetSuggestions,
+        ),
+      },
+    )
+    expect(empty.data.actors).toEqual([])
+    expect(empty.data.cursor).toBeUndefined()
   })
 
-  it('fetches suggestions unauthed', async () => {
+  it('fetches suggestions unauthed', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const { data: authed } = await agent.api.app.bsky.actor.getSuggestions(
       {},
       {
@@ -125,7 +152,8 @@ describe('pds user search views', () => {
     )
   })
 
-  it('returns tagged suggestions', async () => {
+  it('returns tagged suggestions', async ({ network }) => {
+    const agent = network.bsky.getAgent()
     const suggestions = [
       {
         tag: 'test',

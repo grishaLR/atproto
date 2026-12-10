@@ -1,24 +1,20 @@
 import assert from 'node:assert'
 import fs from 'node:fs/promises'
-import * as plc from '@did-plc/lib'
+import type * as plc from '@did-plc/lib'
 import PQueue from 'p-queue'
-import AtpAgent from '@atproto/api'
-import { Keypair } from '@atproto/crypto'
-import { IdResolver } from '@atproto/identity'
-import { DidString, isDidString } from '@atproto/lex'
-import { ActorStore } from '../actor-store/actor-store'
-import { SyncEvtData } from '../repo'
-import { Sequencer } from '../sequencer'
-import { getRecoveryDbFromSequencerLoc } from './sequencer-recovery/recovery-db'
-import { parseIntArg } from './util'
+import type { Keypair } from '@atproto/crypto'
+import { type DidString, isDidString } from '@atproto/lex-schema'
+import type { ActorStore } from '../actor-store/actor-store.js'
+import type { SyncEvtData } from '../repo/index.js'
+import type { Sequencer } from '../sequencer/index.js'
+import { getRecoveryDbFromSequencerLoc } from './sequencer-recovery/recovery-db.js'
+import { parseIntArg } from './util.js'
 
 export type RotateKeysContext = {
   sequencer: Sequencer
   actorStore: ActorStore
-  idResolver: IdResolver
   plcClient: plc.Client
   plcRotationKey: Keypair
-  entrywayAdminAgent?: AtpAgent
 }
 
 export const rotateKeys = async (ctx: RotateKeysContext, args: string[]) => {
@@ -84,7 +80,7 @@ const rotateKeysForRepos = async (
   for (const did of dids) {
     queue.add(async () => {
       try {
-        await updatePlcSigningKey(ctx, did)
+        await updatePlcKeys(ctx, did)
       } catch (err) {
         console.error(`failed to update key for ${did}: ${err}`)
         return
@@ -100,13 +96,13 @@ const rotateKeysForRepos = async (
         return
       }
       try {
-        await ctx.sequencer.sequenceIdentityEvt(did)
+        await ctx.sequencer.sequenceIdentity(did)
       } catch (err) {
         console.error(`failed to sequence new identity evt for ${did}: ${err}`)
         return
       }
       try {
-        await ctx.sequencer.sequenceSyncEvt(did, syncData)
+        await ctx.sequencer.sequenceSync(did, syncData)
       } catch (err) {
         console.error(`failed to sequence for ${did}: ${err}`)
         return
@@ -124,23 +120,22 @@ const rotateKeysForRepos = async (
   console.log('DONE')
 }
 
-const updatePlcSigningKey = async (ctx: RotateKeysContext, did: DidString) => {
-  const updateTo = await ctx.actorStore.keypair(did)
-  const currSigningKey = await ctx.idResolver.did.resolveAtprotoKey(did, true)
-  if (updateTo.did() === currSigningKey) {
-    // already up to date
-    return
+// Publish the signing and KEM keys the PDS holds locally, if the PLC doc differs.
+const updatePlcKeys = async (ctx: RotateKeysContext, did: DidString) => {
+  const keys: Record<string, string> = {
+    atproto: (await ctx.actorStore.keypair(did)).did(),
   }
-  if (ctx.entrywayAdminAgent) {
-    await ctx.entrywayAdminAgent.api.com.atproto.admin.updateAccountSigningKey({
-      did,
-      signingKey: updateTo.did(),
-    })
-  } else {
-    await ctx.plcClient.updateAtprotoKey(
-      did,
-      ctx.plcRotationKey,
-      updateTo.did(),
-    )
-  }
+  const kemKey = await ctx.actorStore.kemKeypair(did)
+  if (kemKey) keys.atproto_kem = kemKey.did()
+
+  const { verificationMethods } = await ctx.plcClient.getDocumentData(did)
+  const upToDate = Object.entries(keys).every(
+    ([id, key]) => verificationMethods[id] === key,
+  )
+  if (upToDate) return
+
+  await ctx.plcClient.updateData(did, ctx.plcRotationKey, (op) => ({
+    ...op,
+    verificationMethods: { ...op.verificationMethods, ...keys },
+  }))
 }

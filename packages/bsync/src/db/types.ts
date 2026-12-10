@@ -1,7 +1,9 @@
-import { DynamicModule, RawBuilder, SelectQueryBuilder } from 'kysely'
-import { Pool as PgPool } from 'pg'
+import type { DynamicModule, RawBuilder, SelectQueryBuilder } from 'kysely'
+import type pg from 'pg'
+type PgPool = pg.Pool
 
-export type DbRef = RawBuilder | ReturnType<DynamicModule['ref']>
+export type DbRef =
+  RawBuilder<unknown> | ReturnType<DynamicModule<unknown>['ref']>
 
 export type AnyQb = SelectQueryBuilder<any, any, any>
 
@@ -12,4 +14,5 @@ export type PgOptions = {
   poolSize?: number
   poolMaxUses?: number
   poolIdleTimeoutMs?: number
+  awsIamAuth?: boolean
 }

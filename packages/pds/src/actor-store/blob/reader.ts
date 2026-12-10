@@ -1,11 +1,11 @@
-import stream from 'node:stream'
-import { Cid, parseCid } from '@atproto/lex-data'
-import { BlobNotFoundError, BlobStore } from '@atproto/repo'
-import { AtUriString } from '@atproto/syntax'
+import { Readable } from 'node:stream'
+import { type Cid, parseCid } from '@atproto/lex-data'
+import { BlobNotFoundError, type BlobStore } from '@atproto/repo'
+import type { AtUriString } from '@atproto/syntax'
 import { InvalidRequestError } from '@atproto/xrpc-server'
-import { countAll, countDistinct, notSoftDeletedClause } from '../../db/util'
-import { com } from '../../lexicons/index.js'
-import { ActorDb } from '../db'
+import { countAll, countDistinct, notSoftDeletedClause } from '../../db/util.js'
+import type { com } from '../../lexicons/index.js'
+import type { ActorDb } from '../db/index.js'
 
 export class BlobReader {
   constructor(
@@ -35,7 +35,7 @@ export class BlobReader {
   async getBlob(cid: Cid): Promise<{
     size: number
     mimeType?: `${string}/${string}`
-    stream: stream.Readable
+    stream: Readable
   }> {
     const metadata = await this.getBlobMetadata(cid)
     const stream = await this.blobstore.getStream(cid).catch((err) => {
@@ -45,7 +45,7 @@ export class BlobReader {
       throw err
     })
 
-    return { ...metadata, stream }
+    return { ...metadata, stream: Readable.from(stream) }
   }
 
   async listBlobs(opts: {
@@ -96,6 +96,16 @@ export class BlobReader {
     return res != null
   }
 
+  async hasSpaceRecordsForBlob(cid: Cid): Promise<boolean> {
+    const res = await this.db.db
+      .selectFrom('space_record_blob')
+      .where('blobCid', '=', cid.toString())
+      .select('blobCid')
+      .limit(1)
+      .executeTakeFirst()
+    return res != null
+  }
+
   async getBlobsForRecord(recordUri: string): Promise<string[]> {
     const res = await this.db.db
       .selectFrom('blob')
@@ -130,11 +140,14 @@ export class BlobReader {
     const { cursor, limit } = opts
     let builder = this.db.db
       .selectFrom('record_blob')
-      .whereNotExists((qb) =>
-        qb
-          .selectFrom('blob')
-          .selectAll()
-          .whereRef('blob.cid', '=', 'record_blob.blobCid'),
+      .where(({ not, exists, selectFrom }) =>
+        not(
+          exists(
+            selectFrom('blob')
+              .selectAll()
+              .whereRef('blob.cid', '=', 'record_blob.blobCid'),
+          ),
+        ),
       )
       .selectAll()
       .orderBy('blobCid', 'asc')

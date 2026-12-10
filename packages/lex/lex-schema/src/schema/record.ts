@@ -1,20 +1,20 @@
-import { LexMap } from '@atproto/lex-data'
+import type { LexMap } from '@atproto/lex-data'
 import {
-  $Typed,
+  type $Typed,
   $typed,
-  InferInput,
-  InferOutput,
-  LexiconRecordKey,
-  NsidString,
+  type InferInput,
+  type InferOutput,
+  type LexiconRecordKey,
+  type NsidString,
+  type RecordKeyValue,
   Schema,
-  TidString,
-  Unknown$TypedObject,
-  ValidationContext,
-  Validator,
+  type Unknown$TypedObject,
+  type ValidationContext,
+  type ValidationResult,
+  type Validator,
 } from '../core.js'
 import { lazyProperty } from '../util/lazy-property.js'
-import { literal } from './literal.js'
-import { string } from './string.js'
+import { type RecordKeySchema, recordKey } from './record-key.js'
 
 /**
  * Infers the record key type from a RecordSchema.
@@ -22,7 +22,7 @@ import { string } from './string.js'
  * @template R - The RecordSchema type
  */
 export type InferRecordKey<R extends RecordSchema> =
-  R extends RecordSchema<infer TKey> ? RecordKeySchemaOutput<TKey> : never
+  R extends RecordSchema<infer TKey> ? RecordKeyValue<TKey> : never
 
 export type TypedRecord<
   TType extends NsidString,
@@ -61,18 +61,24 @@ export class RecordSchema<
 > {
   readonly type = 'record' as const
 
-  keySchema: RecordKeySchema<TKey>
+  readonly key: TKey
+  readonly $type: TType
+  readonly schema: TShape
 
-  constructor(
-    readonly key: TKey,
-    readonly $type: TType,
-    readonly schema: TShape,
-  ) {
+  readonly keySchema: RecordKeySchema<TKey>
+
+  constructor(key: TKey, $type: TType, schema: TShape) {
     super()
-    this.keySchema = recordKey(key)
+    this.key = key
+    this.$type = $type
+    this.schema = schema
+    this.keySchema = recordKey(key) // Validates "key"
   }
 
-  validateInContext(input: unknown, ctx: ValidationContext) {
+  validateInContext(
+    input: unknown,
+    ctx: ValidationContext,
+  ): ValidationResult<InferInput<TShape>> {
     const result = ctx.validate(input, this.schema)
 
     if (!result.success) {
@@ -117,42 +123,6 @@ export class RecordSchema<
   get $isTypeOf(): typeof this.isTypeOf {
     return lazyProperty(this, '$isTypeOf', this.isTypeOf.bind(this))
   }
-}
-
-export type RecordKeySchemaOutput<Key extends LexiconRecordKey> =
-  Key extends 'any'
-    ? string
-    : Key extends 'tid'
-      ? TidString
-      : Key extends 'nsid'
-        ? NsidString
-        : Key extends `literal:${infer L extends string}`
-          ? L
-          : never
-
-export type RecordKeySchema<Key extends LexiconRecordKey> = Schema<
-  RecordKeySchemaOutput<Key>
->
-
-const keySchema = string({ minLength: 1 })
-const tidSchema = string({ format: 'tid' })
-const nsidSchema = string({ format: 'nsid' })
-const selfLiteralSchema = literal('self')
-
-function recordKey<Key extends LexiconRecordKey>(
-  key: Key,
-): RecordKeySchema<Key> {
-  // @NOTE Use cached instances for common schemas
-  if (key === 'any') return keySchema as any
-  if (key === 'tid') return tidSchema as any
-  if (key === 'nsid') return nsidSchema as any
-  if (key.startsWith('literal:')) {
-    const value = key.slice(8) as RecordKeySchemaOutput<Key>
-    if (value === 'self') return selfLiteralSchema as any
-    return literal(value)
-  }
-
-  throw new Error(`Unsupported record key type: ${key}`)
 }
 
 /**

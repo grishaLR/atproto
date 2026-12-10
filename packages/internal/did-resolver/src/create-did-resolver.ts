@@ -1,22 +1,33 @@
-import { AtprotoIdentityDidMethods } from '@atproto/did'
-import { DidCache, DidResolverCached } from './did-cache.js'
+import type { AtprotoIdentityDidMethods } from '@atproto/did'
+import { DidCacheMemory } from './did-cache-memory.js'
+import {
+  type DidCache,
+  type DidCacheErrorHandler,
+  DidResolverCached,
+} from './did-cache.js'
 import {
   DidResolverCommon,
-  DidResolverCommonOptions,
+  type DidResolverCommonOptions,
 } from './did-resolver-common.js'
-import { DidResolver } from './did-resolver.js'
+import type { DidResolver } from './did-resolver.js'
 
 export type { AtprotoIdentityDidMethods }
+export type AtprotoDidResolver = DidResolver<AtprotoIdentityDidMethods>
 
 export type CreateDidResolverOptions = {
   didResolver?: DidResolver<AtprotoIdentityDidMethods>
+  /**
+   * Custom cache for resolved DIDs. If not provided, the resolver will use an
+   * in-memory cache ({@link DidCacheMemory}).
+   */
   didCache?: DidCache
+  onDidCacheError?: DidCacheErrorHandler
 } & Partial<DidResolverCommonOptions>
 
 export function createDidResolver(
-  options: CreateDidResolverOptions,
+  options: CreateDidResolverOptions = {},
 ): DidResolver<AtprotoIdentityDidMethods> {
-  const { didResolver, didCache } = options
+  const { didResolver, didCache, onDidCacheError } = options
 
   if (didResolver instanceof DidResolverCached && !didCache) {
     return didResolver
@@ -24,6 +35,7 @@ export function createDidResolver(
 
   return new DidResolverCached(
     didResolver ?? new DidResolverCommon(options),
-    didCache,
+    didCache ?? new DidCacheMemory(),
+    onDidCacheError,
   )
 }

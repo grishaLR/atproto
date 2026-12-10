@@ -1,75 +1,78 @@
-import { AtpAgent } from '@atproto/api'
-import { SeedClient, TestNetwork } from '@atproto/dev-env'
-import basicSeed from '../seeds/basic'
+import { describe, expect } from 'vitest'
+import { networkTestWithSeed } from '../_fixtures.js'
+import basicSeed from '../seeds/basic.js'
+
+const it = networkTestWithSeed((sc) =>
+  basicSeed(sc, { addModLabels: sc.network.bsky }),
+)
 
 describe('proxies appview procedures', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-
-  let alice: string
-  let bob: string
-  let carol: string
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'proxy_procedures',
-    })
-    agent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc, { addModLabels: network.bsky })
-    await network.processAll()
-    alice = sc.dids.alice
-    bob = sc.dids.bob
-    carol = sc.dids.carol
+  it('maintains muted actors.', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const { alice, bob, carol } = sc.dids
+    try {
+      // mute actors
+      await agent.api.app.bsky.graph.muteActor(
+        { actor: bob },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await agent.api.app.bsky.graph.muteActor(
+        { actor: carol },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+      // check
+      const { data: result1 } = await agent.api.app.bsky.graph.getMutes(
+        {},
+        { headers: sc.getHeaders(alice) },
+      )
+      expect(result1.mutes.map((x) => x.handle).sort()).toEqual([
+        'bob.test',
+        'carol.test',
+      ])
+      // unmute actors
+      await agent.api.app.bsky.graph.unmuteActor(
+        { actor: bob },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+      // check
+      const { data: result2 } = await agent.api.app.bsky.graph.getMutes(
+        {},
+        { headers: sc.getHeaders(alice) },
+      )
+      expect(result2.mutes.map((x) => x.handle)).toEqual(['carol.test'])
+    } finally {
+      await agent.api.app.bsky.graph.unmuteActor(
+        { actor: bob },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await agent.api.app.bsky.graph.unmuteActor(
+        { actor: carol },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+    }
   })
 
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('maintains muted actors.', async () => {
-    // mute actors
-    await agent.api.app.bsky.graph.muteActor(
-      { actor: bob },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    await agent.api.app.bsky.graph.muteActor(
-      { actor: carol },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    // check
-    const { data: result1 } = await agent.api.app.bsky.graph.getMutes(
-      {},
-      { headers: sc.getHeaders(alice) },
-    )
-    expect(result1.mutes.map((x) => x.handle)).toEqual([
-      'carol.test',
-      'bob.test',
-    ])
-    // unmute actors
-    await agent.api.app.bsky.graph.unmuteActor(
-      { actor: bob },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    // check
-    const { data: result2 } = await agent.api.app.bsky.graph.getMutes(
-      {},
-      { headers: sc.getHeaders(alice) },
-    )
-    expect(result2.mutes.map((x) => x.handle)).toEqual(['carol.test'])
-  })
-
-  it('maintains muted actor lists.', async () => {
+  it('maintains muted actor lists.', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const { alice, bob, carol } = sc.dids
     // setup lists
     const bobList = await agent.api.app.bsky.graph.list.create(
       { repo: bob },
@@ -93,48 +96,68 @@ describe('proxies appview procedures', () => {
     )
     await network.processAll()
 
-    // mute lists
-    await agent.api.app.bsky.graph.muteActorList(
-      { list: bobList.uri },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    await agent.api.app.bsky.graph.muteActorList(
-      { list: carolList.uri },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    await network.processAll()
-    // check
-    const { data: result1 } = await agent.api.app.bsky.graph.getListMutes(
-      {},
-      { headers: sc.getHeaders(alice) },
-    )
-    expect(result1.lists.map((x) => x.uri)).toEqual([
-      carolList.uri,
-      bobList.uri,
-    ])
-    // unmute lists
-    await agent.api.app.bsky.graph.unmuteActorList(
-      { list: bobList.uri },
-      {
-        headers: sc.getHeaders(alice),
-        encoding: 'application/json',
-      },
-    )
-    // check
-    const { data: result2 } = await agent.api.app.bsky.graph.getListMutes(
-      {},
-      { headers: sc.getHeaders(alice) },
-    )
-    expect(result2.lists.map((x) => x.uri)).toEqual([carolList.uri])
+    try {
+      // mute lists
+      await agent.api.app.bsky.graph.muteActorList(
+        { list: bobList.uri },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await agent.api.app.bsky.graph.muteActorList(
+        { list: carolList.uri },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+      // check
+      const { data: result1 } = await agent.api.app.bsky.graph.getListMutes(
+        {},
+        { headers: sc.getHeaders(alice) },
+      )
+      expect(result1.lists.map((x) => x.uri).sort()).toEqual(
+        [bobList.uri, carolList.uri].sort(),
+      )
+      // unmute lists
+      await agent.api.app.bsky.graph.unmuteActorList(
+        { list: bobList.uri },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+      // check
+      const { data: result2 } = await agent.api.app.bsky.graph.getListMutes(
+        {},
+        { headers: sc.getHeaders(alice) },
+      )
+      expect(result2.lists.map((x) => x.uri)).toEqual([carolList.uri])
+    } finally {
+      await agent.api.app.bsky.graph.unmuteActorList(
+        { list: bobList.uri },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await agent.api.app.bsky.graph.unmuteActorList(
+        { list: carolList.uri },
+        {
+          headers: sc.getHeaders(alice),
+          encoding: 'application/json',
+        },
+      )
+      await network.processAll()
+    }
   })
 
-  it('maintains notification last seen state.', async () => {
+  it('maintains notification last seen state.', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const { alice } = sc.dids
     // check original notifs
     const { data: result1 } =
       await agent.api.app.bsky.notification.listNotifications(

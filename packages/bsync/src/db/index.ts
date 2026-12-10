@@ -1,29 +1,31 @@
 import assert from 'node:assert'
-import { EventEmitter } from 'node:stream'
+import { EventEmitter } from 'node:events'
 import {
   Kysely,
-  KyselyPlugin,
-  Migrator,
-  PluginTransformQueryArgs,
-  PluginTransformResultArgs,
+  type KyselyPlugin,
+  type PluginTransformQueryArgs,
+  type PluginTransformResultArgs,
   PostgresDialect,
-  QueryResult,
-  RootOperationNode,
-  UnknownRow,
+  type QueryResult,
+  type RootOperationNode,
+  type UnknownRow,
 } from 'kysely'
-import { Pool as PgPool, types as pgTypes } from 'pg'
-import TypedEmitter from 'typed-emitter'
-import { dbLogger } from '../logger'
-import * as migrations from './migrations'
-import { DbMigrationProvider } from './migrations/provider'
-import { DatabaseSchema, DatabaseSchemaType } from './schema'
-import { PgOptions } from './types'
+import { Migrator } from 'kysely/migration'
+import pg from 'pg'
+const { Pool: PgPool, types: pgTypes } = pg
+type PgPool = InstanceType<typeof PgPool>
+import { dbLogger } from '../logger.js'
+import { pgAwsIamAuthConfig } from './aws-iam-auth.js'
+import * as migrations from './migrations/index.js'
+import { DbMigrationProvider } from './migrations/provider.js'
+import type { DatabaseSchema, DatabaseSchemaType } from './schema/index.js'
+import type { PgOptions } from './types.js'
 
 export class Database {
   pool: PgPool
   db: DatabaseSchema
   migrator: Migrator
-  txEvt = new EventEmitter() as TxnEmitter
+  txEvt = new EventEmitter<TxnEvents>()
   destroyed = false
 
   constructor(
@@ -40,7 +42,9 @@ export class Database {
       const pool =
         opts.pool ??
         new PgPool({
-          connectionString: url,
+          ...(opts.awsIamAuth
+            ? pgAwsIamAuthConfig(url)
+            : { connectionString: url }),
           max: opts.poolSize,
           maxUses: opts.poolMaxUses,
           idleTimeoutMillis: opts.poolIdleTimeoutMs,
@@ -187,10 +191,8 @@ class LeakyTxPlugin implements KyselyPlugin {
   }
 }
 
-type TxnEmitter = TypedEmitter<TxnEvents>
-
 type TxnEvents = {
-  commit: () => void
+  commit: []
 }
 
 const noopAsync = async () => {}

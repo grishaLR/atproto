@@ -1,5 +1,5 @@
 import { ScopeStringSyntax } from './syntax-string.js'
-import { NeRoArray, ParamValue, ScopeSyntax } from './syntax.js'
+import type { NeRoArray, ParamValue, ScopeSyntax } from './syntax.js'
 
 type InferParamPredicate<T extends (value: ParamValue) => boolean> =
   T extends ((value: ParamValue) => value is infer U extends ParamValue)
@@ -24,7 +24,7 @@ type ParamsSchema = Record<
     }
 >
 
-type InferParams<S extends ParamsSchema> = {
+export type InferParams<S extends ParamsSchema> = {
   [K in keyof S]:
     | (S[K]['required'] extends true
         ? never

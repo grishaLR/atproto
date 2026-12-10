@@ -1,8 +1,9 @@
-import { ScopeStringFor } from '../lib/syntax'
-import { LexPermissionSyntax } from '../lib/syntax-lexicon'
-import { AccountPermission } from './account-permission'
-import { IdentityPermission } from './identity-permission'
-import { IncludeScope, LexiconPermissionSet } from './include-scope'
+import { describe, expect, it } from 'vitest'
+import { LexPermissionSyntax } from '../lib/syntax-lexicon.js'
+import type { ScopeStringFor } from '../lib/syntax.js'
+import { AccountPermission } from './account-permission.js'
+import { IdentityPermission } from './identity-permission.js'
+import { IncludeScope, type LexiconPermissionSet } from './include-scope.js'
 
 describe('IncludeScope', () => {
   describe('static', () => {
@@ -629,6 +630,115 @@ describe('IncludeScope', () => {
                 permissions: [permission],
               }),
             ).toEqual([])
+          })
+        })
+      })
+
+      describe('space', () => {
+        describe('enabled', () => {
+          it('space permission with type only', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: 'com.example.calendar.group',
+                    action: ['read', 'create', 'update', 'delete'],
+                  },
+                ],
+              }),
+            ).toEqual(['space:com.example.calendar.group'])
+          })
+
+          it('space permission with type and collection', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: 'com.example.calendar.group',
+                    collection: ['com.example.calendar.event'],
+                    action: ['create', 'update'],
+                  },
+                ],
+              }),
+            ).toEqual([
+              'space:com.example.calendar.group?collection=com.example.calendar.event&action=create&action=update',
+            ])
+          })
+        })
+
+        describe('rejects', () => {
+          it('space type outside the include namespace', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: 'app.bsky.group',
+                  },
+                ],
+              }),
+            ).toEqual([])
+          })
+
+          it('wildcard space type (too broad for a permission-set)', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: '*',
+                  },
+                ],
+              }),
+            ).toEqual([])
+          })
+        })
+
+        describe('allows cross-namespace collections', () => {
+          // The space type must be under the set's authority, but collections
+          // may be a wildcard or live under a different authority.
+          it('collection outside the include namespace', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: 'com.example.calendar.group',
+                    collection: ['app.bsky.feed.post'],
+                  },
+                ],
+              }),
+            ).toEqual([
+              'space:com.example.calendar.group?collection=app.bsky.feed.post',
+            ])
+          })
+
+          it('wildcard collection', () => {
+            expect(
+              compilePermissions('include:com.example.calendar.auth', {
+                type: 'permission-set',
+                permissions: [
+                  {
+                    type: 'permission',
+                    resource: 'space',
+                    spaceType: 'com.example.calendar.group',
+                    collection: ['*'],
+                  },
+                ],
+              }),
+            ).toEqual(['space:com.example.calendar.group?collection=*'])
           })
         })
       })

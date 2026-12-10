@@ -1,32 +1,68 @@
 import assert from 'node:assert'
-import getPort from 'get-port'
 import * as uint8arrays from 'uint8arrays'
+import { Database as BskyDatabase } from '@atproto/bsky'
+import { Database as BsyncDatabase } from '@atproto/bsync'
 import { wait } from '@atproto/common-web'
+import { Database as OzoneDatabase } from '@atproto/ozone'
 import { createServiceJwt } from '@atproto/xrpc-server'
-import { TestBsky } from './bsky'
-import { EXAMPLE_LABELER } from './const'
-import { IntrospectServer } from './introspect'
-import { TestNetworkNoAppView } from './network-no-appview'
-import { TestOzone } from './ozone'
-import { TestPds } from './pds'
-import { TestPlc } from './plc'
-import { LexiconAuthorityProfile } from './service-profile-lexicon'
-import { OzoneServiceProfile } from './service-profile-ozone'
-import { TestServerParams } from './types'
-import { mockNetworkUtilities } from './util'
+import { TestBsky } from './bsky.js'
+import { TestBsync } from './bsync.js'
+import { EXAMPLE_LABELER } from './const.js'
+import getPort from './get-port.js'
+import { IntrospectServer } from './introspect.js'
+import { TestNetworkNoAppView } from './network-no-appview.js'
+import { TestOzone } from './ozone.js'
+import { TestPds } from './pds.js'
+import { TestPlc } from './plc.js'
+import { LexiconAuthorityProfile } from './service-profile-lexicon.js'
+import { OzoneServiceProfile } from './service-profile-ozone.js'
+import { SetupStack, disposableStack } from './setup-stack.js'
+import type { TestServerParams } from './types.js'
+import { mockNetworkUtilities } from './util.js'
 
 const ADMIN_USERNAME = 'admin'
 const ADMIN_PASSWORD = 'admin-pass'
 
-export class TestNetwork extends TestNetworkNoAppView {
+/**
+ * The postgres schemas of the services of a network created with this
+ * `dbPostgresSchema`.
+ */
+function serviceSchemas(dbPostgresSchema: string | undefined) {
+  return {
+    bsync: `bsync_${dbPostgresSchema}`,
+    bsky: `appview_${dbPostgresSchema}`,
+    ozone: `ozone_${dbPostgresSchema || 'db'}`,
+  }
+}
+
+export class TestNetwork
+  extends TestNetworkNoAppView
+  implements AsyncDisposable
+{
   constructor(
     public plc: TestPlc,
     public pds: TestPds,
+    public bsync: TestBsync,
     public bsky: TestBsky,
     public ozone: TestOzone,
     public introspect?: IntrospectServer,
+    disposable?: AsyncDisposable,
   ) {
-    super(plc, pds)
+    super(
+      plc,
+      pds,
+      [],
+      undefined,
+      disposable ??
+        disposableStack((stack) => {
+          stack.use(plc)
+          stack.use(bsync)
+          stack.use(bsky)
+          stack.use(pds)
+          stack.use(ozone)
+          if (introspect) stack.use(introspect)
+        }),
+    )
   }
 
   static async create(
@@ -38,8 +74,12 @@ export class TestNetwork extends TestNetworkNoAppView {
     assert(redisHost, 'Missing redis host for tests')
     const dbPostgresSchema =
       params.dbPostgresSchema || process.env.DB_POSTGRES_SCHEMA
+    const schemas = serviceSchemas(dbPostgresSchema)
+
+    await using stack = new SetupStack()
 
     const plc = await TestPlc.create(params.plc ?? {})
+    stack.use(plc)
 
     const bskyPort = params.bsky?.port ?? (await getPort())
     const pdsPort = params.pds?.port ?? (await getPort())
@@ -51,6 +91,11 @@ export class TestNetwork extends TestNetworkNoAppView {
       inviteRequired: false,
       port: await getPort(),
     })
+    // @NOTE Only needed during setup: closed when create() returns or unwinds
+    // (disposing it again through `stack` is a no-op). A SetupStack, so that a
+    // failing close() neither masks a setup error nor rejects a finished setup.
+    await using setupOnlyStack = stack.use(new SetupStack())
+    setupOnlyStack.use(thirdPartyPds)
 
     const ozoneUrl = `http://localhost:${ozonePort}`
 
@@ -63,14 +108,24 @@ export class TestNetwork extends TestNetworkNoAppView {
     const lexiconAuthorityProfile =
       await LexiconAuthorityProfile.create(thirdPartyPds)
 
+    const bsyncApiKey = 'bsync-api-key'
+    const bsync = await TestBsync.create({
+      apiKeys: [bsyncApiKey],
+      dbUrl: dbPostgresUrl,
+      dbSchema: schemas.bsync,
+    })
+    stack.use(bsync)
+
     const bsky = await TestBsky.create({
       port: bskyPort,
       plcUrl: plc.url,
       pdsPort,
+      bsyncApiKey,
+      bsyncUrl: bsync.url,
       rolodexUrl: process.env.BSKY_ROLODEX_URL,
       rolodexIgnoreBadTls: true,
       repoProvider: `ws://localhost:${pdsPort}`,
-      dbPostgresSchema: `appview_${dbPostgresSchema}`,
+      dbPostgresSchema: schemas.bsky,
       dbPostgresUrl,
       redisHost,
       modServiceDid: ozoneServiceProfile.did,
@@ -80,6 +135,8 @@ export class TestNetwork extends TestNetworkNoAppView {
         '3f916c70dc69e4c5e83877f013325b11ecac31742e6a42f5c4fb240d0703d9d5=',
       ...params.bsky,
     })
+    stack.use(bsky)
+    bsync.ctx.dataplaneClients = [bsky.ctx.dataplane]
 
     const pds = await TestPds.create({
       port: pdsPort,
@@ -91,6 +148,7 @@ export class TestNetwork extends TestNetworkNoAppView {
       lexiconDidAuthority: lexiconAuthorityProfile.did,
       ...params.pds,
     })
+    stack.use(pds)
 
     // mock before any events start flowing from pds so that we don't miss e.g. any handle resolutions.
     mockNetworkUtilities(pds, bsky)
@@ -100,7 +158,7 @@ export class TestNetwork extends TestNetworkNoAppView {
       plcUrl: plc.url,
       signingKey: ozoneServiceProfile.key,
       serverDid: ozoneServiceProfile.did,
-      dbPostgresSchema: `ozone_${dbPostgresSchema || 'db'}`,
+      dbPostgresSchema: schemas.ozone,
       dbPostgresUrl,
       appviewUrl: bsky.url,
       appviewDid: bsky.ctx.cfg.serverDid,
@@ -112,6 +170,7 @@ export class TestNetwork extends TestNetworkNoAppView {
       verifierPassword: 'temp',
       ...params.ozone,
     })
+    stack.use(ozone)
 
     await ozoneServiceProfile.migrateTo(pds)
     await ozoneServiceProfile.createRecords()
@@ -126,7 +185,7 @@ export class TestNetwork extends TestNetworkNoAppView {
     await pds.processAll()
     await ozone.processAll()
     await bsky.sub.processAll()
-    await thirdPartyPds.close()
+    await bsky.bsyncSub.processAll(await bsync.getStreamHeads())
 
     // Weird but if we do this before pds.processAll() somehow appview loses this user and tests in different parts fail because appview doesn't return this user in various contexts anymore
     const ozoneVerifierPassword =
@@ -137,26 +196,61 @@ export class TestNetwork extends TestNetworkNoAppView {
 
     let introspect: IntrospectServer | undefined = undefined
     if (params.introspect?.port) {
-      introspect = await IntrospectServer.start(
+      const introspectServer = await IntrospectServer.start(
         params.introspect.port,
         plc,
         pds,
+        bsync,
         bsky,
         ozone,
       )
+      stack.use(introspectServer)
+      introspect = introspectServer
     }
 
-    return new TestNetwork(plc, pds, bsky, ozone, introspect)
+    return new TestNetwork(
+      plc,
+      pds,
+      bsync,
+      bsky,
+      ozone,
+      introspect,
+      stack.move(),
+    )
+  }
+
+  /**
+   * Migrates the postgres schemas that {@link TestNetwork.create} uses with
+   * these params, so that a network created on that database, or on a copy of
+   * it (`CREATE DATABASE … TEMPLATE`), has no migration left to run.
+   */
+  static async migrate(
+    params: Pick<TestServerParams, 'dbPostgresUrl' | 'dbPostgresSchema'>,
+  ): Promise<void> {
+    const url = params.dbPostgresUrl
+    const schemas = serviceSchemas(params.dbPostgresSchema)
+    await using stack = new AsyncDisposableStack()
+    const dbs = [
+      new BsyncDatabase({ url, schema: schemas.bsync }),
+      new BskyDatabase({ url, schema: schemas.bsky }),
+      new OzoneDatabase({ url, schema: schemas.ozone }),
+    ]
+    for (const db of dbs) stack.defer(() => db.close())
+    // @NOTE One at a time: kysely's migration lock is database-wide.
+    for (const db of dbs) await db.migrateToLatestOrThrow()
   }
 
   async processFullSubscription(timeout = 5000) {
     const sub = this.bsky.sub
+    // If the subscription is not running, there is no point in
+    // waiting for it to process events
+    if (!sub.running) return
     const start = Date.now()
     const lastSeq = await this.pds.ctx.sequencer.curr()
     if (!lastSeq) return
     while (Date.now() - start < timeout) {
       await sub.processAll()
-      const runnerCursor = await sub.runner.getCursor()
+      const runnerCursor = await sub.getCursor()
       // if subscription claims to be done, ensure we are at the most recent cursor from PDS, else wait to process again
       // (the subscription may claim to be finished before the PDS has even emitted it's event)
       if (runnerCursor && runnerCursor >= lastSeq) {
@@ -170,6 +264,11 @@ export class TestNetwork extends TestNetworkNoAppView {
   async processAll(timeout?: number) {
     await this.pds.processAll()
     await this.ozone.processAll()
+    await this.bsky.sub.processAll()
+    await this.bsky.bsyncSub.processAll(
+      await this.bsync.getStreamHeads(),
+      timeout,
+    )
     await this.processFullSubscription(timeout)
   }
 
@@ -202,11 +301,14 @@ export class TestNetwork extends TestNetworkNoAppView {
   }
 
   async close() {
-    await Promise.all(this.feedGens.map((fg) => fg.close()))
-    await this.ozone.close()
-    await this.bsky.close()
-    await this.pds.close()
-    await this.plc.close()
-    await this.introspect?.close()
+    try {
+      await this.processAll()
+    } finally {
+      await super.close()
+    }
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.close()
   }
 }

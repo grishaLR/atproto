@@ -1,32 +1,41 @@
-import { useLingui } from '@lingui/react/macro'
+import { msg } from '@lingui/core/macro'
 import {
-  ReactNode,
+  type ReactNode,
   createContext,
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useErrorBoundary } from 'react-error-boundary'
-import type {
-  Account,
-  ConfirmResetPasswordInput,
-  InitiatePasswordResetInput,
-  Session,
-  SignInInput,
-  SignOutInput,
-  SignUpInput,
-  VerifyHandleAvailabilityInput,
-} from '@atproto/oauth-provider-api'
+import type { Account, DidString, Session } from '@atproto/oauth-provider-api'
 import { Api, UnauthorizedError, UnknownRequestUriError } from '#/lib/api.ts'
 import { upsert } from '#/lib/util.ts'
-import { useCurrentLocale } from '#/locales/locale-provider'
-import { useNotificationsContext } from './notifications'
+import { useCurrentLocale } from '#/locales/locale-provider.jsx'
+import { useCustomizationData } from './customization.js'
+import { useNotificationsContext } from './notifications.js'
 
 export type { Session }
 
 export type SessionWithToken = Session & {
   ephemeralToken?: string
+}
+
+/**
+ * The parts of the session state that TanStack Router's `beforeLoad` guards
+ * read, on an object whose identity never changes.
+ *
+ * @NOTE The getters are the point. A guard runs outside React — during a
+ * navigation, which is typically dispatched from the very event handler that
+ * just signed the user in — so a value captured at render time would be one
+ * render behind and the guard would reject the account it was sent to.
+ */
+export type SessionStore = {
+  readonly sessions: readonly Session[]
+  readonly session: Session | null
+  readonly canSignUp: boolean
+  readonly canSwitchAccounts: boolean
 }
 
 export type SessionContextType = {
@@ -35,26 +44,32 @@ export type SessionContextType = {
   setSession: (session: Pick<Session, 'account'> | null) => void
 
   api: Api
-
-  doSignIn: (data: Omit<SignInInput, 'locale'>) => Promise<void>
-  doSignOut: (data: SignOutInput) => Promise<void>
-  doInitiatePasswordReset: (
-    data: Omit<InitiatePasswordResetInput, 'locale'>,
-  ) => Promise<void>
-  doConfirmResetPassword: (data: ConfirmResetPasswordInput) => Promise<void>
-  doValidateNewHandle: (data: VerifyHandleAvailabilityInput) => Promise<void>
-  doSignUp: (data: Omit<SignUpInput, 'locale'>) => Promise<void>
-  doConsent: (
-    sub: string,
-    scope?: string | undefined,
-  ) => Promise<{ url: string }>
-  doReject: () => Promise<{ url: string }>
+  store: SessionStore
+  canSignUp: boolean
+  canSwitchAccounts: boolean
+  disableRemember: boolean
+  rememberDefault: boolean
+  forcedIdentifier: undefined | string
+  leave: undefined | (() => void | Promise<void>)
 }
 
 const SessionContext = createContext<null | SessionContextType>(null)
 SessionContext.displayName = 'SessionContext'
 
-export enum InitialSelectedSession {
+type SessionState = {
+  sessions: readonly SessionWithToken[]
+  current: DidString | null
+}
+
+function findSession(
+  sessions: readonly SessionWithToken[],
+  current: DidString | null,
+): SessionWithToken | null {
+  if (!current) return null
+  return sessions.find((s) => s.account.did === current) ?? null
+}
+
+export const enum InitialSelectedSession {
   First,
   Only,
 }
@@ -62,193 +77,220 @@ export enum InitialSelectedSession {
 export type SessionProviderProps = {
   children: ReactNode
   initialSessions: readonly Session[]
-  initialSelected?: string | InitialSelectedSession
+  initialSelected?: DidString | InitialSelectedSession
+  disableRemember: boolean
+  rememberDefault: boolean
+  forcedIdentifier?: string
+  leave?: () => void | Promise<void>
 }
 
 export function SessionProvider({
   children,
   initialSessions,
-  initialSelected,
+  initialSelected = undefined,
+  disableRemember,
+  rememberDefault,
+  forcedIdentifier = undefined,
+  leave = undefined,
 }: SessionProviderProps) {
-  const { t } = useLingui()
   const locale = useCurrentLocale()
-  const { showBoundary } = useErrorBoundary<UnknownRequestUriError>()
-  const { notify } = useNotificationsContext()
-  const [current, setCurrent] = useState(() => {
-    if (initialSelected === InitialSelectedSession.First) {
-      return initialSessions[0]?.account.sub ?? null
-    }
-    if (initialSelected === InitialSelectedSession.Only) {
-      return initialSessions.length === 1
-        ? initialSessions[0].account.sub
-        : null
-    }
-    if (initialSessions.some((s) => s.account.sub === initialSelected)) {
-      return initialSelected
-    }
-    return null
-  })
-  const [sessions, setSessions] =
-    useState<readonly SessionWithToken[]>(initialSessions)
+  const { availableUserDomains } = useCustomizationData()
+  const { showBoundary } = useErrorBoundary()
+  const { notifyError } = useNotificationsContext()
+  const [state, setState] = useState<SessionState>(() => {
+    const initialSession: Session | undefined = forcedIdentifier
+      ? initialSessions.find(
+          (s) =>
+            s.account.handle === forcedIdentifier ||
+            s.account.did === forcedIdentifier,
+        )
+      : initialSelected === InitialSelectedSession.First
+        ? initialSessions[0]
+        : initialSelected === InitialSelectedSession.Only
+          ? initialSessions.length === 1
+            ? initialSessions[0]
+            : undefined
+          : initialSelected != null
+            ? initialSessions.find((s) => s.account.did === initialSelected)
+            : undefined
 
-  const session = useMemo(() => {
-    return current
-      ? sessions.find((s) => s.account.sub === current) ?? null
-      : null
-  }, [sessions, current])
+    return {
+      sessions: initialSessions,
+      current: initialSession ? initialSession.account.did : null,
+    }
+  })
+
+  // @NOTE The ref is the state the router's guards read; `state` is the same
+  // value, for React. Only ever written from an event handler (through
+  // `update`), never during render.
+  const stateRef = useRef(state)
+
+  const update = useCallback(
+    (fn: (state: SessionState) => SessionState) => {
+      const next = fn(stateRef.current)
+      if (next === stateRef.current) return
+      stateRef.current = next
+      setState(next)
+    },
+    [setState],
+  )
+
+  const { sessions } = state
+  const session = useMemo(
+    () => findSession(state.sessions, state.current),
+    [state],
+  )
 
   const setSession = useCallback(
     (session: { account: Account } | null) => {
-      setCurrent(
-        session && sessions.some((s) => s.account.sub === session.account.sub)
-          ? session.account.sub
-          : null,
-      )
+      update((state) => ({
+        ...state,
+        current:
+          session &&
+          state.sessions.some((s) => s.account.did === session.account.did)
+            ? session.account.did
+            : null,
+      }))
     },
-    [sessions, setCurrent],
+    [update],
   )
 
   const upsertSession = useCallback(
     ({
       account,
       ephemeralToken,
-      // The server will tell us if the user needs to consent to the
-      // authorization. Defaults to true in case of sign-ups
-      consentRequired = true,
       // When a new session is inserted, it is assumed that the user just
       // created the session, and therefore, login is not required.
       loginRequired = false,
     }: { account: Account } & Partial<SessionWithToken>) => {
-      setSessions((sessions) => {
-        return upsert(
-          sessions,
-          {
-            account,
-            ephemeralToken,
-            loginRequired,
-            consentRequired,
-          },
-          (s) => s.account.sub === account.sub,
-        )
-      })
-      setCurrent(account.sub)
+      update((state) => ({
+        sessions: upsert(
+          state.sessions,
+          { account, ephemeralToken, loginRequired },
+          (s) => s.account.did === account.did,
+        ),
+        current: account.did,
+      }))
     },
-    [setCurrent, setSessions],
+    [update],
   )
 
-  const removeSession = useCallback((sub: string) => {
-    setSessions((sessions) => sessions.filter((s) => s.account.sub !== sub))
-    setCurrent((current) => (current === sub ? null : current))
-  }, [])
+  const upsertAccount = useCallback(
+    (account: Account) => {
+      update((state) => ({
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.account.did === account.did ? { ...s, account } : s,
+        ),
+      }))
+    },
+    [update],
+  )
+
+  const removeSession = useCallback(
+    (did: string | string[]) => {
+      const dids = Array.isArray(did) ? did : [did]
+      update((state) => ({
+        sessions: state.sessions.filter((s) => !dids.includes(s.account.did)),
+        current:
+          state.current != null && dids.includes(state.current)
+            ? null
+            : state.current,
+      }))
+    },
+    [update],
+  )
 
   const api = useMemo(() => {
     return new Api({
+      locale,
       onFetchError(err) {
         if (err instanceof UnknownRequestUriError) showBoundary(err)
         if (err instanceof UnauthorizedError) {
-          if (session) removeSession(session.account.sub)
+          if (session) removeSession(session.account.did)
 
-          notify({
-            variant: 'error',
-            title: t`Unauthorized`,
-            description: t`Your session has expired. Please sign in again.`,
+          notifyError(err, {
+            title: msg`Unauthorized`,
+            description: msg`Your session has expired. Please sign in again.`,
           })
         }
         throw err
+      },
+      onFetchSuccess: {
+        // Session updates
+        '/sign-in': ({ output }) => upsertSession(output),
+        '/sign-up': ({ output }) => upsertSession(output),
+        '/sign-out': ({ input }) => removeSession(input.did),
+        '/delete-account-confirm': ({ input }) => removeSession(input.did),
+
+        // Account updates
+        '/enable-email-otp': ({ output }) => upsertAccount(output.account),
+        '/disable-email-otp': ({ output }) => upsertAccount(output.account),
+        '/update-handle': ({ output }) => upsertAccount(output.account),
+        '/update-email-confirm': ({ output }) => upsertAccount(output.account),
+        '/verify-email-confirm': ({ output }) => upsertAccount(output.account),
+        '/deactivate-account': ({ output }) => upsertAccount(output.account),
+        '/reactivate-account': ({ output }) => upsertAccount(output.account),
       },
       headers: session?.ephemeralToken
         ? () => ({ Authorization: `Bearer ${session.ephemeralToken}` })
         : undefined,
     })
-  }, [session, showBoundary, setCurrent, notify, t])
+  }, [
+    locale,
+    session,
+    showBoundary,
+    upsertAccount,
+    upsertSession,
+    removeSession,
+    notifyError,
+  ])
 
-  const doSignIn = useCallback(
-    async (data: Omit<SignInInput, 'locale'>) => {
-      const response = await api.fetch('POST', '/sign-in', { ...data, locale })
-      upsertSession(response)
-    },
-    [api, locale, upsertSession],
+  const hasDomains = !!availableUserDomains?.length
+  const canSignUp = hasDomains && !forcedIdentifier
+  const canSwitchAccounts = !forcedIdentifier
+
+  const store = useMemo(
+    (): SessionStore => ({
+      get sessions() {
+        return stateRef.current.sessions
+      },
+      get session() {
+        const { sessions, current } = stateRef.current
+        return findSession(sessions, current)
+      },
+      canSignUp,
+      canSwitchAccounts,
+    }),
+    [canSignUp, canSwitchAccounts],
   )
 
-  const doInitiatePasswordReset = useCallback(
-    async (data: Omit<InitiatePasswordResetInput, 'locale'>) => {
-      await api.fetch('POST', '/reset-password-request', { ...data, locale })
-    },
-    [api, locale],
-  )
-
-  const doConfirmResetPassword = useCallback(
-    async (data: ConfirmResetPasswordInput) => {
-      await api.fetch('POST', '/reset-password-confirm', data)
-    },
-    [api],
-  )
-
-  const doValidateNewHandle = useCallback(
-    async (data: VerifyHandleAvailabilityInput) => {
-      await api.fetch('POST', '/verify-handle-availability', data)
-    },
-    [api],
-  )
-
-  const doSignUp = useCallback(
-    async (data: Omit<SignUpInput, 'locale'>) => {
-      const response = await api.fetch('POST', '/sign-up', { ...data, locale })
-      upsertSession(response)
-    },
-    [api, locale, upsertSession],
-  )
-
-  const doSignOut = useCallback(
-    async ({ sub }: SignOutInput) => {
-      await api.fetch('POST', '/sign-out', { sub })
-      setSessions((sessions) => sessions.filter((s) => s.account.sub !== sub))
-      setCurrent((sessions) => (sessions === sub ? null : sessions))
-    },
-    [api],
-  )
-
-  const doConsent = useCallback(
-    async (sub: string, scope?: string) => {
-      return api.fetch('POST', '/consent', { sub, scope })
-    },
-    [api, sessions],
-  )
-
-  const doReject = useCallback(async () => {
-    return api.fetch('POST', '/reject', {})
-  }, [api])
-
-  const value = useMemo<SessionContextType>(
-    () => ({
+  const value = useMemo(
+    (): SessionContextType => ({
       api,
-
+      store,
       sessions,
       session,
       setSession,
-
-      doSignIn,
-      doSignOut,
-      doInitiatePasswordReset,
-      doConfirmResetPassword,
-      doValidateNewHandle,
-      doSignUp,
-      doConsent,
-      doReject,
+      leave,
+      disableRemember,
+      rememberDefault,
+      forcedIdentifier,
+      canSignUp,
+      canSwitchAccounts,
     }),
     [
       api,
+      store,
       sessions,
       session,
       setSession,
-      doSignIn,
-      doSignOut,
-      doInitiatePasswordReset,
-      doConfirmResetPassword,
-      doValidateNewHandle,
-      doSignUp,
-      doConsent,
-      doReject,
+      leave,
+      disableRemember,
+      rememberDefault,
+      forcedIdentifier,
+      canSignUp,
+      canSwitchAccounts,
     ],
   )
 

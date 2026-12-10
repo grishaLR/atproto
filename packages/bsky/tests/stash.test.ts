@@ -1,15 +1,14 @@
-import { TestNetwork } from '@atproto/dev-env'
+import { describe, expect } from 'vitest'
+import type { TestNetwork } from '@atproto/dev-env'
 import { lexStringify } from '@atproto/lex'
-import { StashClient } from '../dist/stash'
 import { app } from '../src/lexicons/index.js'
+import { networkTest } from './_fixtures.js'
 
 type Database = TestNetwork['bsky']['db']
 
-describe('private data', () => {
-  let network: TestNetwork
-  let stashClient: StashClient
-  let db: Database
+const it = networkTest
 
+describe('private data', () => {
   const actorDid = 'did:plc:example'
   // This lexicon has nothing special other than being simple, convenient to use in a test.
   const namespace = app.bsky.actor.defs.profileAssociatedChat
@@ -26,24 +25,18 @@ describe('private data', () => {
     invalid: 'all',
   }
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_private_data',
-    })
-    db = network.bsky.db
-    stashClient = network.bsky.ctx.stashClient
-  })
-
-  afterEach(async () => {
-    await clearPrivateData(db)
-  })
-
-  afterAll(async () => {
-    await network.close()
+  it.beforeEach(({ network }) => network.processAll())
+  it.afterEach(async ({ network }) => {
+    // Drain pending bsync ops before clearing, so a stale op can't land after
+    // the reset.
+    await network.processAll()
+    await clearPrivateData(network.bsky.db)
   })
 
   describe('create', () => {
-    it('creates entry', async () => {
+    it('creates entry', async ({ network }) => {
+      const stashClient = network.bsky.ctx.stashClient
+      const db = network.bsky.db
       await stashClient.create({
         actorDid,
         namespace,
@@ -69,7 +62,8 @@ describe('private data', () => {
       })
     })
 
-    it('validates lexicon', async () => {
+    it('validates lexicon', async ({ network }) => {
+      const stashClient = network.bsky.ctx.stashClient
       expect(() =>
         stashClient.create({
           actorDid,
@@ -86,7 +80,9 @@ describe('private data', () => {
   })
 
   describe('update', () => {
-    it('updates entry', async () => {
+    it('updates entry', async ({ network }) => {
+      const stashClient = network.bsky.ctx.stashClient
+      const db = network.bsky.db
       await stashClient.create({
         actorDid,
         namespace,
@@ -120,7 +116,8 @@ describe('private data', () => {
       })
     })
 
-    it('validates lexicon', async () => {
+    it('validates lexicon', async ({ network }) => {
+      const stashClient = network.bsky.ctx.stashClient
       expect(() =>
         stashClient.update({
           actorDid,
@@ -137,7 +134,9 @@ describe('private data', () => {
   })
 
   describe('delete', () => {
-    it('deletes entry', async () => {
+    it('deletes entry', async ({ network }) => {
+      const stashClient = network.bsky.ctx.stashClient
+      const db = network.bsky.db
       await stashClient.create({
         actorDid,
         namespace,

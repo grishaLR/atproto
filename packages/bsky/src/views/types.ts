@@ -1,4 +1,4 @@
-import { app, chat, com } from '../lexicons/index.js'
+import { app, type chat, com, type site } from '../lexicons/index.js'
 
 // app.bsky.actor
 
@@ -10,6 +10,7 @@ export type KnownFollowers = app.bsky.actor.defs.KnownFollowers
 export type ProfileAssociatedActivitySubscription =
   app.bsky.actor.defs.ProfileAssociatedActivitySubscription
 export type ProfileAssociatedChat = app.bsky.actor.defs.ProfileAssociatedChat
+export type ProfileLinkView = app.bsky.actor.defs.ProfileLinkView
 export type ProfileView = app.bsky.actor.defs.ProfileView
 export type ProfileViewBasic = app.bsky.actor.defs.ProfileViewBasic
 export type ProfileViewDetailed = app.bsky.actor.defs.ProfileViewDetailed
@@ -33,9 +34,25 @@ export const isVideoEmbedType = app.bsky.embed.video.$isTypeOf
 export type VideoEmbed = app.bsky.embed.video.Main
 export type VideoEmbedView = app.bsky.embed.video.View
 
+export const isGalleryEmbedType = app.bsky.embed.gallery.$isTypeOf
+export type GalleryEmbed = app.bsky.embed.gallery.Main
+export type GalleryEmbedView = app.bsky.embed.gallery.View
+export const isGalleryImageEmbedType = app.bsky.embed.gallery.image.$isTypeOf
+export type GalleryImageEmbed = app.bsky.embed.gallery.Image
+export type GalleryImageEmbedView = app.bsky.embed.gallery.ViewImage
+
 export const isExternalEmbedType = app.bsky.embed.external.$isTypeOf
 export type ExternalEmbed = app.bsky.embed.external.Main
 export type ExternalEmbedView = app.bsky.embed.external.View
+export type ExternalRecordView =
+  | app.bsky.embed.external.ViewArticle
+  | app.bsky.embed.external.ViewArticlePublication
+  | app.bsky.embed.external.ViewGallery
+  | app.bsky.embed.external.ViewLivestream
+export type ExternalEmbedSourceView = app.bsky.embed.external.ViewExternalSource
+export type ExternalEmbedSourceThemeView =
+  app.bsky.embed.external.ViewExternalSourceTheme
+export type ExternalEmbedColorRgb = app.bsky.embed.external.ColorRgb
 
 export const isRecordEmbedType = app.bsky.embed.record.$isTypeOf
 export type RecordEmbed = app.bsky.embed.record.Main
@@ -53,6 +70,7 @@ export type RecordWithMediaEmbedView = app.bsky.embed.recordWithMedia.View
 export type Embed =
   | ImagesEmbed
   | VideoEmbed
+  | GalleryEmbed
   | ExternalEmbed
   | RecordEmbed
   | RecordWithMedia
@@ -60,6 +78,7 @@ export type Embed =
 export type EmbedView =
   | ImagesEmbedView
   | VideoEmbedView
+  | GalleryEmbedView
   | ExternalEmbedView
   | RecordEmbedView
   | RecordWithMediaView
@@ -67,11 +86,7 @@ export type EmbedView =
 export type MaybePostView = PostView | NotFoundPost | BlockedPost
 
 export type RecordEmbedViewInternal =
-  | PostEmbedView
-  | GeneratorView
-  | ListView
-  | LabelerView
-  | StarterPackViewBasic
+  PostEmbedView | GeneratorView | ListView | LabelerView | StarterPackViewBasic
 
 // app.bsky.feed
 
@@ -96,6 +111,7 @@ export type BlockedPost = app.bsky.feed.defs.BlockedPost
 export type GeneratorView = app.bsky.feed.defs.GeneratorView
 export type NotFoundPost = app.bsky.feed.defs.NotFoundPost
 export type PostView = app.bsky.feed.defs.PostView
+export type KnownLikers = app.bsky.feed.defs.KnownLikers
 export const isPostViewType = app.bsky.feed.defs.postView.$isTypeOf
 
 export type GateRecord = app.bsky.feed.threadgate.Main
@@ -173,3 +189,9 @@ export const validateStrongRef = com.atproto.repo.strongRef.$safeValidate
 // com.germnetwork.declaration
 
 export type GermDeclarationRecord = com.germnetwork.declaration.Main
+export type ProfileLinkRecord = app.bsky.actor.link.Main
+
+// site.standard
+
+export type SiteStandardDocumentRecord = site.standard.document.Main
+export type SiteStandardPublicationRecord = site.standard.publication.Main

@@ -1,3 +1,9 @@
+import * as isoDatestringValidator from 'iso-datestring-validator'
+
+// Node ESM interop wraps "iso-datestring-validator" as { default: { ... } }
+// @TODO Remove "iso-datestring-validator" dependency
+const { isValidISODateString } = ((m) => m.default ?? m)(isoDatestringValidator)
+
 /**
  * Indicates a date or string is not a valid representation of a datetime
  * according to the atproto
@@ -120,6 +126,38 @@ export function isDatetimeString<I>(input: I): input is I & DatetimeString {
 }
 
 /**
+ * Matches any ISO-ish datetime string. This is a more lenient check than
+ * the strict {@link isDatetimeString} guard, which only allows datetimes that
+ * fully conform to the AT Protocol specification (e.g. must include timezone).
+ */
+export function isDatetimeStringLenient<I>(
+  input: I,
+): input is I & DatetimeString {
+  // @NOTE the returned type assertion is inaccurate wrt. the DatetimeString
+  // type definition. A more accurate solution would be to use a branded type
+  // instead of a template literal for the "datetime" format
+
+  if (typeof input !== 'string') return false
+
+  // @NOTE The "iso-datestring-validator" implementation is *not* compliant with
+  // the AT Protocol datetime specification. In particular, it rejects some
+  // valid AT Protocol datetimes (eg: "1985-04-12T23:20:50.1235678912345Z",
+  // "1985-04-12T23:20:50.123+01:45", "1985-04-12T23:20:50.1234567890Z"). For
+  // this reason, we accept anything that passes "isDatetimeString" validation.
+  // That check runs first because it is much cheaper ("isValidISODateString"
+  // compiles new RegExp objects on every call), and because virtually every
+  // datetime found in practice passes it.
+  if (isDatetimeString(input)) return true
+
+  try {
+    return isValidISODateString(input)
+  } catch {
+    // isValidISODateString can throw on some inputs.
+    return false
+  }
+}
+
+/**
  * Returns the input if it is a valid {@link DatetimeString} format string, or
  * `undefined` if it is not.
  *
@@ -149,7 +187,13 @@ export function currentDatetimeString(): DatetimeString {
  * @throws InvalidDatetimeError if the input date is not a valid atproto datetime (eg, it is too far in the future or past, or it normalizes to a negative year).
  * @see {@link DatetimeString}
  */
-export function toDatetimeString(date: Date): DatetimeString {
+export function toDatetimeString(
+  input: Date | string | number,
+): DatetimeString {
+  const date =
+    typeof input === 'string' || typeof input === 'number'
+      ? new Date(input)
+      : input
   return asAtprotoDate(date).toISOString()
 }
 

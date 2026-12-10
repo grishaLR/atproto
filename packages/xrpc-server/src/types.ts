@@ -1,9 +1,16 @@
-import { IncomingMessage } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import { Readable } from 'node:stream'
-import { NextFunction, Request, Response } from 'express'
+import type { NextFunction, Request, Response } from 'express'
+import type { JsonToLexOptions } from '@atproto/lex-json'
 import { l } from '@atproto/lex-schema'
-import { ErrorResult, XRPCError } from './errors'
-import { CalcKeyFn, CalcPointsFn, RateLimiterI } from './rate-limiter'
+import type { ErrorResult, XRPCError } from './errors.js'
+import type {
+  CalcKeyFn,
+  CalcPointsFn,
+  RateLimiterErrorHandler,
+  RateLimiterI,
+} from './rate-limiter.js'
+import type { Overwrite } from './util.js'
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -22,6 +29,13 @@ export type Options = {
     global?: ServerRateLimitDescription<HandlerContext>[]
     shared?: ServerRateLimitDescription<HandlerContext>[]
     bypass?: (ctx: HandlerContext) => boolean
+    /**
+     * Skip route-specific rate limits that don't define their own `calcKey`,
+     * and so would otherwise be keyed on the client IP. Useful when an
+     * upstream proxy already enforces per-IP limits. Shared and global rate
+     * limits are not affected.
+     */
+    skipDefaultKeyedRouteLimits?: boolean
   }
   /**
    * By default, errors are converted to {@link XRPCError} using
@@ -97,8 +111,7 @@ export type Input = void | HandlerInput
 export type Output = void | HandlerSuccess | HandlerPipeThrough | ErrorResult
 
 export type AuthVerifier<C, A extends AuthResult = AuthResult> =
-  | ((ctx: C) => Awaitable<A | ErrorResult>)
-  | ((ctx: C) => Awaitable<A>)
+  ((ctx: C) => Awaitable<A | ErrorResult>) | ((ctx: C) => Awaitable<A>)
 
 export type MethodAuthContext<P extends Params = Params> = {
   params: P
@@ -118,6 +131,7 @@ export type HandlerContext<
 > = MethodAuthContext<P> & {
   auth: A
   input: I
+  signal: AbortSignal
   resetRouteRateLimits: () => Promise<void>
 }
 
@@ -137,6 +151,7 @@ export type RateLimiterCreator<T extends HandlerContext = HandlerContext> = <
   calcKey: CalcKeyFn<C>
   calcPoints: CalcPointsFn<C>
   failClosed?: boolean
+  onError?: RateLimiterErrorHandler<C>
 }) => RateLimiterI<C>
 
 export type ServerRateLimitDescription<
@@ -161,11 +176,11 @@ export type RouteRateLimitOpts<C extends HandlerContext = HandlerContext> = {
   points: number
   calcKey?: CalcKeyFn<C>
   calcPoints?: CalcPointsFn<C>
+  failClosed?: boolean
 }
 
 export type RateLimitOpts<C extends HandlerContext = HandlerContext> =
-  | SharedRateLimitOpts<C>
-  | RouteRateLimitOpts<C>
+  SharedRateLimitOpts<C> | RouteRateLimitOpts<C>
 
 export function isSharedRateLimitOpts<
   C extends HandlerContext = HandlerContext,
@@ -178,6 +193,23 @@ export type RouteOptions = {
   jsonLimit?: number
   textLimit?: number
   paramsParseLoose?: boolean
+  /**
+   * Options used to decode (`jsonToLex`) and validate (`schema.parse`) JSON
+   * request payloads. Only supported by routes registered with `server.add()`.
+   */
+  inputProcessingOptions?: Overwrite<
+    JsonToLexOptions & l.ParseOptions,
+    {
+      // @NOTE JsonToLexOptions and l.ParseOptions both have a "strict"
+      // property, with different defaults. Both are kept when unset.
+      /**
+       * Applies to both decoding and validation when set. When unset, JSON
+       * decoding uses lenient limits (`false`) while schema validation stays
+       * strict (`true`).
+       */
+      strict?: boolean
+    }
+  >
 }
 
 export type MethodAuth<

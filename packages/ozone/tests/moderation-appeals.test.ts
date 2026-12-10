@@ -1,52 +1,27 @@
+import { describe, expect } from 'vitest'
 import {
   ComAtprotoModerationDefs,
   ToolsOzoneModerationDefs,
 } from '@atproto/api'
-import {
-  ModeratorClient,
-  SeedClient,
-  TestNetwork,
-  basicSeed,
-} from '@atproto/dev-env'
-import {
-  REASONMISLEADING,
-  REASONSPAM,
-} from '../src/lexicon/types/com/atproto/moderation/defs'
-import { REVIEWESCALATED } from '../src/lexicon/types/tools/ozone/moderation/defs'
+import { postsTest } from './_fixtures.js'
 
-describe('moderation-appeals', () => {
-  let network: TestNetwork
-  let sc: SeedClient
-  let modClient: ModeratorClient
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'ozone_moderation_appeals',
-    })
-    sc = network.getSeedClient()
-    modClient = network.ozone.getModClient()
-    await basicSeed(sc)
-    await network.processAll()
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
-  const assertSubjectStatus = async (
-    subject: string,
-    status: string,
-    appealed: boolean | undefined,
-  ): Promise<ToolsOzoneModerationDefs.SubjectStatusView | undefined> => {
-    const res = await modClient.queryStatuses({
-      subject,
-    })
-    expect(res.subjectStatuses[0]?.reviewState).toEqual(status)
-    expect(res.subjectStatuses[0]?.appealed).toEqual(appealed)
-    return res.subjectStatuses[0]
-  }
-
-  describe('appeals from users', () => {
+const it = postsTest.extend(
+  'appeals',
+  { scope: 'file' },
+  async ({ network, sc }) => {
+    const modClient = network.ozone.getModClient()
+    const assertSubjectStatus = async (
+      subject: string,
+      status: string,
+      appealed: boolean | undefined,
+    ): Promise<ToolsOzoneModerationDefs.SubjectStatusView | undefined> => {
+      const res = await modClient.queryStatuses({
+        subject,
+      })
+      expect(res.subjectStatuses[0]?.reviewState).toEqual(status)
+      expect(res.subjectStatuses[0]?.appealed).toEqual(appealed)
+      return res.subjectStatuses[0]
+    }
     const getBobsPostSubject = () => ({
       $type: 'com.atproto.repo.strongRef',
       uri: sc.posts[sc.dids.bob][1].ref.uriStr,
@@ -61,13 +36,39 @@ describe('moderation-appeals', () => {
       status: string,
       appealed: boolean | undefined,
     ) => assertSubjectStatus(getBobsPostSubject().uri, status, appealed)
+    const getAlicesPostSubject = () => ({
+      $type: 'com.atproto.repo.strongRef',
+      uri: sc.posts[sc.dids.alice][1].ref.uriStr,
+      cid: sc.posts[sc.dids.alice][1].ref.cidStr,
+    })
+    return {
+      assertSubjectStatus,
+      getBobsPostSubject,
+      getCarolPostSubject,
+      assertBobsPostStatus,
+      getAlicesPostSubject,
+    }
+  },
+)
 
-    it('only changes subject status if original author of the content or a moderator is appealing', async () => {
+describe('moderation-appeals', () => {
+  describe('appeals from users', () => {
+    it('only changes subject status if original author of the content or a moderator is appealing', async ({
+      network,
+      sc,
+      appeals: {
+        assertSubjectStatus,
+        getBobsPostSubject,
+        getCarolPostSubject,
+        assertBobsPostStatus,
+      },
+    }) => {
+      const modClient = network.ozone.getModClient()
       // Create a report by alice
       await modClient.emitEvent({
         event: {
           $type: 'tools.ozone.moderation.defs#modEventReport',
-          reportType: REASONMISLEADING,
+          reportType: ComAtprotoModerationDefs.REASONMISLEADING,
         },
         subject: getBobsPostSubject(),
       })
@@ -75,7 +76,7 @@ describe('moderation-appeals', () => {
       await assertBobsPostStatus(ToolsOzoneModerationDefs.REVIEWOPEN, undefined)
 
       // Create a report as normal user with appeal type
-      expect(
+      await expect(
         sc.createReport({
           reportedBy: sc.dids.carol,
           reasonType: ComAtprotoModerationDefs.REASONAPPEAL,
@@ -97,14 +98,18 @@ describe('moderation-appeals', () => {
       })
 
       // Verify that appeal status changed when appeal report was emitted by moderator
-      const status = await assertBobsPostStatus(REVIEWESCALATED, true)
+      const status = await assertBobsPostStatus(
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
+        true,
+      )
+      expect(status?.tags).toContain('report:appeal')
       // @ts-expect-error unspecced ?
       expect(status?.appealedAt).not.toBeNull()
 
       // Create a report as normal user for carol's post
       await sc.createReport({
         reportedBy: sc.dids.alice,
-        reasonType: REASONMISLEADING,
+        reasonType: ComAtprotoModerationDefs.REASONMISLEADING,
         reason: 'lies!',
         subject: getCarolPostSubject(),
       })
@@ -123,13 +128,18 @@ describe('moderation-appeals', () => {
         subject: getCarolPostSubject(),
       })
       // Verify that the appeal status on carol's post is true
-      await assertSubjectStatus(
+      const carolStatus = await assertSubjectStatus(
         getCarolPostSubject().uri,
-        REVIEWESCALATED,
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
         true,
       )
+      expect(carolStatus?.tags).toContain('report:appeal')
     })
-    it('allows multiple appeals and updates last appealed timestamp', async () => {
+    it('allows multiple appeals and updates last appealed timestamp', async ({
+      network,
+      appeals: { getBobsPostSubject, assertBobsPostStatus },
+    }) => {
+      const modClient = network.ozone.getModClient()
       // Resolve appeal with acknowledge
       await modClient.emitEvent({
         event: {
@@ -138,7 +148,10 @@ describe('moderation-appeals', () => {
         subject: getBobsPostSubject(),
       })
 
-      const previousStatus = await assertBobsPostStatus(REVIEWESCALATED, false)
+      const previousStatus = await assertBobsPostStatus(
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
+        false,
+      )
 
       await modClient.emitEvent({
         event: {
@@ -149,7 +162,10 @@ describe('moderation-appeals', () => {
       })
 
       // Verify that even after the appeal event by bob for his post, the appeal status is true again with new timestamp
-      const newStatus = await assertBobsPostStatus(REVIEWESCALATED, true)
+      const newStatus = await assertBobsPostStatus(
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
+        true,
+      )
       expect(
         new Date(`${previousStatus?.lastAppealedAt}`).getTime(),
       ).toBeLessThan(new Date(`${newStatus?.lastAppealedAt}`).getTime())
@@ -157,17 +173,16 @@ describe('moderation-appeals', () => {
   })
 
   describe('appeal resolution', () => {
-    const getAlicesPostSubject = () => ({
-      $type: 'com.atproto.repo.strongRef',
-      uri: sc.posts[sc.dids.alice][1].ref.uriStr,
-      cid: sc.posts[sc.dids.alice][1].ref.cidStr,
-    })
-    it('appeal status is maintained while review state changes based on incoming events', async () => {
+    it('appeal status is maintained while review state changes based on incoming events', async ({
+      network,
+      appeals: { assertSubjectStatus, getAlicesPostSubject },
+    }) => {
+      const modClient = network.ozone.getModClient()
       // Bob reports alice's post
       await modClient.emitEvent({
         event: {
           $type: 'tools.ozone.moderation.defs#modEventReport',
-          reportType: REASONMISLEADING,
+          reportType: ComAtprotoModerationDefs.REASONMISLEADING,
         },
         subject: getAlicesPostSubject(),
       })
@@ -191,7 +206,7 @@ describe('moderation-appeals', () => {
 
       await assertSubjectStatus(
         getAlicesPostSubject().uri,
-        REVIEWESCALATED,
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
         true,
       )
 
@@ -199,15 +214,15 @@ describe('moderation-appeals', () => {
       await modClient.emitEvent({
         event: {
           $type: 'tools.ozone.moderation.defs#modEventReport',
-          reportType: REASONSPAM,
+          reportType: ComAtprotoModerationDefs.REASONSPAM,
         },
         subject: getAlicesPostSubject(),
       })
 
-      // Assert that the status is still REVIEWESCALATED, as report events are meant to do
+      // Assert that the status is still ToolsOzoneModerationDefs.REVIEWESCALATED, as report events are meant to do
       await assertSubjectStatus(
         getAlicesPostSubject().uri,
-        REVIEWESCALATED,
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
         true,
       )
 
@@ -221,7 +236,7 @@ describe('moderation-appeals', () => {
 
       await assertSubjectStatus(
         getAlicesPostSubject().uri,
-        REVIEWESCALATED,
+        ToolsOzoneModerationDefs.REVIEWESCALATED,
         true,
       )
 

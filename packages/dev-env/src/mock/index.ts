@@ -1,11 +1,15 @@
-import { AtpAgent, COM_ATPROTO_MODERATION } from '@atproto/api'
-import { ConflictingQueueError } from '@atproto/api/dist/client/types/tools/ozone/queue/createQueue'
-import { Database } from '@atproto/bsky'
-import { AtUri, AtUriString } from '@atproto/syntax'
-import { EXAMPLE_LABELER, RecordRef, TestNetwork } from '../index'
-import { postTexts, replyTexts } from './data'
-import blurHashB64 from './img/blur-hash-avatar-b64'
-import labeledImgB64 from './img/labeled-img-b64'
+import {
+  type AtpAgent,
+  COM_ATPROTO_MODERATION,
+  ToolsOzoneQueueCreateQueue,
+} from '@atproto/api'
+import type { Database } from '@atproto/bsky'
+import { AtUri, type AtUriString } from '@atproto/syntax'
+import { EXAMPLE_LABELER, RecordRef, type TestNetwork } from '../index.js'
+import { seedAtmosphere } from '../seed/atmosphere.js'
+import { postTexts, replyTexts } from './data.js'
+import blurHashB64 from './img/blur-hash-avatar-b64.js'
+import labeledImgB64 from './img/labeled-img-b64.js'
 
 // NOTE
 // deterministic date generator
@@ -97,6 +101,26 @@ export async function generateMockSetup(env: TestNetwork) {
 
   const [alice, bob, carla, triage, mod, adminMod, labeler] = userAgents
 
+  // @NOTE The client uses declared age outside regions requiring age assurance.
+  for (const user of [alice, bob]) {
+    await user.app.bsky.actor.putPreferences({
+      preferences: [
+        {
+          $type: 'app.bsky.actor.defs#personalDetailsPref',
+          birthDate: '1990-01-01T00:00:00.000Z',
+        },
+      ],
+    })
+  }
+
+  // @NOTE Wait for actor rows to exist before seeding age assurance state.
+  await env.processAll()
+  await env.bsky.db.db
+    .updateTable('actor')
+    .set({ ageAssuranceStatus: 'assured', ageAssuranceAccess: 'full' })
+    .where('did', 'in', [alice.did, bob.did])
+    .execute()
+
   // Create chat declarations for all users
   for (const user of userAgents) {
     await user.chat.bsky.actor.declaration.create(
@@ -127,7 +151,7 @@ export async function generateMockSetup(env: TestNetwork) {
         headers: await adminHeaders('tools.ozone.queue.createQueue'),
       })
     } catch (err) {
-      if (!(err instanceof ConflictingQueueError)) {
+      if (!(err instanceof ToolsOzoneQueueCreateQueue.ConflictingQueueError)) {
         throw err
       }
     }
@@ -294,6 +318,33 @@ export async function generateMockSetup(env: TestNetwork) {
     val: 'dmca-violation',
   })
 
+  // post with a gallery of images
+  const galleryItems: Array<any> = []
+  for (let i = 0; i < 10; i++) {
+    galleryItems.push({
+      $type: 'app.bsky.embed.gallery#image',
+      image: uploadedImg.data.blob,
+      alt: 'naughty ' + (i + 1),
+      aspectRatio: {
+        $type: 'app.bsky.embed.defs#aspectRatio',
+        width: 10,
+        height: 10,
+      },
+    })
+  }
+  const galleryPost = await bob.app.bsky.feed.post.create(
+    { repo: bob.assertDid },
+    {
+      text: 'look at my cool pics',
+      embed: {
+        $type: 'app.bsky.embed.gallery',
+        items: galleryItems,
+      },
+      createdAt: date.next().value,
+    },
+  )
+  posts.push(galleryPost)
+
   // a set of replies
   for (let i = 0; i < 100; i++) {
     const targetUri = picka(posts).uri
@@ -302,20 +353,25 @@ export async function generateMockSetup(env: TestNetwork) {
       repo: urip.host,
       rkey: urip.rkey,
     })
+    const targetRef = { uri: target.uri, cid: target.cid }
     const author = picka(userAgents)
-    posts.push(
-      await author.app.bsky.feed.post.create(
+    try {
+      const post = await author.app.bsky.feed.post.create(
         { repo: author.did },
         {
           text: picka(replyTexts),
           reply: {
-            root: target.value.reply ? target.value.reply.root : target,
-            parent: target,
+            root: target.value.reply?.root ?? targetRef,
+            parent: targetRef,
           },
           createdAt: date.next().value,
         },
-      ),
-    )
+      )
+
+      posts.push(post)
+    } catch (err) {
+      console.error('Failed to create reply', err)
+    }
   }
 
   // a set of likes
@@ -622,8 +678,22 @@ export async function generateMockSetup(env: TestNetwork) {
 
   await setVerifier(env.bsky.db, alice.assertDid)
 
+  const atmosphere = await seedAtmosphere(env, {
+    author: alice,
+    photographer: bob,
+    streamer: carla,
+    reporter: triage,
+  })
+  console.table(
+    atmosphere.records.map(({ title, reportId, uri }) => ({
+      fixture: title,
+      reportId,
+      uri,
+    })),
+  )
+
   // @TODO These are useful when testing complex threads, but don't need to be enabled all the time. We could make it configurable.
-  // import * as seedThreadV2 from '../seed/thread-v2'
+  // import * as seedThreadV2 from '../seed/thread-v2.js'
   // const sc = env.getSeedClient()
   // await seedThreadV2.simple(sc)
   // await seedThreadV2.long(sc)

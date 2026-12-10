@@ -1,13 +1,8 @@
-import {
-  Agent,
-  XrpcFailure,
-  buildAgent,
-  xrpc,
-  xrpcSafe,
-} from '@atproto/lex-client'
+import type { Agent, XrpcFailure } from '@atproto/lex-rpc'
+import { buildAgent, xrpc, xrpcSafe } from '@atproto/lex-rpc'
 import { LexAuthFactorError } from './error.js'
 import { com } from './lexicons/index.js'
-import { extractPdsUrl, extractXrpcErrorCode } from './util.js'
+import { extractPdsEndpoint, extractXrpcErrorCode } from './util.js'
 
 /**
  * Represents a failure response when refreshing a session.
@@ -278,7 +273,12 @@ export class PasswordSession implements Agent, AsyncDisposable {
     // would be to tee() the input stream but that would bufferize the entire
     // stream in memory which can lead to memory starvation. Instead, we will
     // return the original response and let the calling code handle retries.
-    if (ReadableStream && init?.body instanceof ReadableStream) {
+    // @NOTE ReadableStream is not defined in every environment (e.g. React
+    // Native), in which case referencing it would throw a ReferenceError.
+    if (
+      typeof ReadableStream === 'function' &&
+      init?.body instanceof ReadableStream
+    ) {
       return initialRes
     }
 
@@ -629,7 +629,7 @@ export class PasswordSession implements Agent, AsyncDisposable {
 }
 
 function fetchUrl(sessionData: SessionData, path: string): URL {
-  const pdsUrl = extractPdsUrl(sessionData.didDoc)
+  const pdsUrl = extractPdsEndpoint(sessionData.didDoc)
   return new URL(path, pdsUrl ?? sessionData.service)
 }
 

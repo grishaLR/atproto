@@ -1,9 +1,15 @@
 import assert from 'node:assert'
 import path from 'node:path'
 import { DAY, HOUR, SECOND } from '@atproto/common'
-import { BrandingInput, HcaptchaConfig } from '@atproto/oauth-provider'
-import { ensureValidDid } from '@atproto/syntax'
-import { ServerEnvironment } from './env'
+import type {
+  BrandingConfig,
+  HcaptchaConfig,
+} from '@atproto/oauth-provider/provider'
+import { type DidString, ensureValidDid, isValidDid } from '@atproto/syntax'
+import pkg from '../../package.json' with { type: 'json' }
+import type { ServerEnvironment } from './env.js'
+
+export type { BrandingConfig }
 
 // off-config but still from env:
 // logging: LOG_LEVEL, LOG_SYSTEMS, LOG_ENABLED, LOG_DESTINATION
@@ -16,12 +22,17 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
       ? `http://localhost:${port}`
       : `https://${hostname}`
   const did = env.serviceDid ?? `did:web:${hostname}`
+
+  if (!isValidDid(did)) {
+    throw new Error(`Invalid service DID: ${did}`)
+  }
+
   const serviceCfg: ServerConfig['service'] = {
     port,
     hostname,
     publicUrl,
     did,
-    version: env.version, // default?
+    version: env.version || pkg.version,
     privacyPolicyUrl: env.privacyPolicyUrl,
     termsOfServiceUrl: env.termsOfServiceUrl,
     contactEmailAddress: env.contactEmailAddress,
@@ -29,6 +40,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     maxImportSize: env.maxImportSize,
     blobUploadLimit: env.blobUploadLimit ?? 5 * 1024 * 1024, // 5mb
     devMode: env.devMode ?? false,
+    trustedProxies: env.trustedProxies,
   }
 
   const dbLoc = (name: string) => {
@@ -36,18 +48,21 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
   }
 
   const disableWalAutoCheckpoint = env.disableWalAutoCheckpoint ?? false
+  const synchronousFull = env.synchronousFull ?? false
 
   const dbCfg: ServerConfig['db'] = {
     accountDbLoc: env.accountDbLocation ?? dbLoc('account.sqlite'),
     sequencerDbLoc: env.sequencerDbLocation ?? dbLoc('sequencer.sqlite'),
     didCacheDbLoc: env.didCacheDbLocation ?? dbLoc('did_cache.sqlite'),
     disableWalAutoCheckpoint,
+    synchronousFull,
   }
 
   const actorStoreCfg: ServerConfig['actorStore'] = {
     directory: env.actorStoreDirectory ?? dbLoc('actors'),
     cacheSize: env.actorStoreCacheSize ?? 100,
     disableWalAutoCheckpoint,
+    synchronousFull,
   }
 
   let blobstoreCfg: ServerConfig['blobstore']
@@ -59,6 +74,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
       provider: 's3',
       bucket: env.blobstoreS3Bucket,
       uploadTimeoutMs: env.blobstoreS3UploadTimeoutMs || 20000,
+      requestTimeoutMs: env.blobstoreS3RequestTimeoutMs,
       region: env.blobstoreS3Region,
       endpoint: env.blobstoreS3Endpoint,
       forcePathStyle: env.blobstoreS3ForcePathStyle,
@@ -84,6 +100,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     throw new Error('Must configure either S3 or disk blobstore')
   }
 
+  // @NOTE when behind an entryway, this should be configured to match the entryway's domains
   let serviceHandleDomains: string[]
   if (env.serviceHandleDomains && env.serviceHandleDomains.length > 0) {
     serviceHandleDomains = env.serviceHandleDomains
@@ -122,9 +139,11 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     )
     entrywayCfg = {
       url: env.entrywayUrl,
+      apiUrl: env.entrywayApiUrl ?? env.entrywayUrl,
       did: env.entrywayDid,
       jwtPublicKeyHex: env.entrywayJwtVerifyKeyK256PublicKeyHex,
       plcRotationKey: env.entrywayPlcRotationKey,
+      requireServiceAuth: env.entrywayRequireServiceAuth ?? false,
     }
   }
 
@@ -152,6 +171,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     emailCfg = {
       smtpUrl: env.emailSmtpUrl,
       fromAddress: env.emailFromAddress,
+      disableConfirmationLink: env.emailDisableConfirmationLink ?? false,
     }
   }
 
@@ -167,6 +187,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     moderationEmailCfg = {
       smtpUrl: env.moderationEmailSmtpUrl,
       fromAddress: env.moderationEmailAddress,
+      disableConfirmationLink: false,
     }
   }
 
@@ -185,7 +206,27 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
       url: env.bskyAppViewUrl,
       did: env.bskyAppViewDid,
       cdnUrlPattern: env.bskyAppViewCdnUrlPattern,
+      maxRequestsPerSecond: env.bskyAppViewMaxRequestsPerSecond ?? 0,
+      maxConcurrentRequests: env.bskyAppViewMaxConcurrentRequests ?? 0,
+      maxQueuedRequests: env.bskyAppViewMaxQueuedRequests ?? 1500,
+      maxQueueMs: env.bskyAppViewMaxQueueMs ?? 5000,
     }
+    assert(
+      bskyAppViewCfg.maxRequestsPerSecond >= 0,
+      'PDS_BSKY_APP_VIEW_MAX_REQUESTS_PER_SECOND must not be negative (0 means no limit).',
+    )
+    assert(
+      bskyAppViewCfg.maxConcurrentRequests >= 0,
+      'PDS_BSKY_APP_VIEW_MAX_CONCURRENT_REQUESTS must not be negative (0 means no limit).',
+    )
+    assert(
+      bskyAppViewCfg.maxQueuedRequests >= 0,
+      'PDS_BSKY_APP_VIEW_MAX_QUEUED_REQUESTS must not be negative.',
+    )
+    assert(
+      bskyAppViewCfg.maxQueueMs >= 0,
+      'PDS_BSKY_APP_VIEW_MAX_QUEUE_MS must not be negative (0 means never wait).',
+    )
   }
 
   let modServiceCfg: ServerConfig['modService'] = null
@@ -231,6 +272,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
         bypassIps: env.rateLimitBypassIps?.map((ipOrCidr) =>
           ipOrCidr.split('/')[0]?.trim(),
         ),
+        disableIpLimits: env.disableIpRateLimits,
       }
     : { enabled: false }
 
@@ -238,11 +280,13 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
 
   const fetchCfg: ServerConfig['fetch'] = {
     disableSsrfProtection: env.disableSsrfProtection ?? env.devMode ?? false,
+    useSystemDnsLookup: env.useSystemDnsLookup ?? false,
     maxResponseSize: env.fetchMaxResponseSize ?? 512 * 1024, // 512kb
   }
 
   const proxyCfg: ServerConfig['proxy'] = {
     disableSsrfProtection: env.disableSsrfProtection ?? env.devMode ?? false,
+    useSystemDnsLookup: env.useSystemDnsLookup ?? false,
     allowHTTP2: env.proxyAllowHTTP2 ?? false,
     headersTimeout: env.proxyHeadersTimeout ?? 10e3,
     bodyTimeout: env.proxyBodyTimeout ?? 30e3,
@@ -252,6 +296,48 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
         ? env.proxyMaxRetries
         : 0,
     preferCompressed: env.proxyPreferCompressed ?? false,
+  }
+
+  const brandingCfg = {
+    name: env.serviceName ?? `${hostname} PDS`,
+    logo: env.logoUrl,
+    colors: {
+      primary: env.primaryColor,
+
+      error: env.errorColor,
+      warning: env.warningColor,
+      info: env.infoColor,
+      success: env.successColor,
+    },
+    background: {
+      light: env.backgroundLightUrl,
+      dark: env.backgroundDarkUrl,
+    },
+    links: [
+      {
+        title: { en: 'Home', fr: 'Accueil' },
+        href: env.homeUrl,
+        rel: 'canonical' as const, // Prevents login page from being indexed
+      },
+      {
+        title: { en: 'Terms of Service' },
+        href: env.termsOfServiceUrl,
+        rel: 'terms-of-service' as const,
+      },
+      {
+        title: { en: 'Privacy Policy' },
+        href: env.privacyPolicyUrl,
+        rel: 'privacy-policy' as const,
+      },
+      {
+        title: { en: 'Support' },
+        href: env.supportUrl,
+        rel: 'help' as const,
+      },
+    ].filter(
+      <T extends { href?: string }>(f: T): f is T & { href: string } =>
+        f.href != null && f.href !== '',
+    ),
   }
 
   const oauthCfg: ServerConfig['oauth'] = entrywayCfg
@@ -272,61 +358,7 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
                   tokenSalt: env.hcaptchaTokenSalt,
                 }
               : undefined,
-          branding: {
-            name: env.serviceName ?? `${hostname} PDS`,
-            logo: env.logoUrl,
-            colors: {
-              light: env.lightColor,
-              dark: env.darkColor,
-
-              contrastSaturation: env.contrastSaturation,
-
-              primary: env.primaryColor,
-              primaryContrast: env.primaryColorContrast,
-              primaryHue: env.primaryColorHue,
-
-              error: env.errorColor,
-              errorContrast: env.errorColorContrast,
-              errorHue: env.errorColorHue,
-
-              warning: env.warningColor,
-              warningContrast: env.warningColorContrast,
-              warningHue: env.warningColorHue,
-
-              info: env.infoColor,
-              infoContrast: env.infoColorContrast,
-              infoHue: env.infoColorHue,
-
-              success: env.successColor,
-              successContrast: env.successColorContrast,
-              successHue: env.successColorHue,
-            },
-            links: [
-              {
-                title: { en: 'Home', fr: 'Accueil' },
-                href: env.homeUrl,
-                rel: 'canonical' as const, // Prevents login page from being indexed
-              },
-              {
-                title: { en: 'Terms of Service' },
-                href: env.termsOfServiceUrl,
-                rel: 'terms-of-service' as const,
-              },
-              {
-                title: { en: 'Privacy Policy' },
-                href: env.privacyPolicyUrl,
-                rel: 'privacy-policy' as const,
-              },
-              {
-                title: { en: 'Support' },
-                href: env.supportUrl,
-                rel: 'help' as const,
-              },
-            ].filter(
-              <T extends { href?: string }>(f: T): f is T & { href: string } =>
-                f.href != null && f.href !== '',
-            ),
-          },
+          branding: brandingCfg,
           trustedClients: env.trustedOAuthClients,
         },
       }
@@ -336,6 +368,19 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
   if (env.lexiconDidAuthority != null) {
     ensureValidDid(env.lexiconDidAuthority)
     lexiconCfg.didAuthority = env.lexiconDidAuthority
+  }
+
+  const spacesMigrationState = env.spacesMigration ?? 'enabled'
+  if (!isSpacesMigrationState(spacesMigrationState)) {
+    throw new Error(
+      `PDS_SPACES_MIGRATION must be one of ${SPACES_MIGRATION_STATES.join(', ')}, got "${spacesMigrationState}"`,
+    )
+  }
+  const spacesMigrationCfg: ServerConfig['spacesMigration'] = {
+    state: spacesMigrationState,
+    publishIntervalMs: env.spacesMigrationPublishIntervalMs ?? 4_500,
+    jitterWindowMs: env.spacesMigrationJitterWindowMs ?? DAY,
+    sweepIntervalMs: env.spacesMigrationSweepIntervalMs ?? 25,
   }
 
   return {
@@ -358,7 +403,9 @@ export const envToCfg = (env: ServerEnvironment): ServerConfig => {
     fetch: fetchCfg,
     lexicon: lexiconCfg,
     proxy: proxyCfg,
+    branding: brandingCfg,
     oauth: oauthCfg,
+    spacesMigration: spacesMigrationCfg,
   }
 }
 
@@ -381,16 +428,18 @@ export type ServerConfig = {
   crawlers: string[]
   fetch: FetchConfig
   proxy: ProxyConfig
+  branding: BrandingConfig
   oauth: OAuthConfig
   lexicon: LexiconResolverConfig
+  spacesMigration: SpacesMigrationConfig
 }
 
 export type ServiceConfig = {
   port: number
   hostname: string
   publicUrl: string
-  did: string
-  version?: string
+  did: DidString
+  version: string
   privacyPolicyUrl?: string
   termsOfServiceUrl?: string
   acceptingImports: boolean
@@ -398,6 +447,13 @@ export type ServiceConfig = {
   blobUploadLimit: number
   contactEmailAddress?: string
   devMode: boolean
+  /**
+   * The proxies trusted to report the client IP through `X-Forwarded-For`, as
+   * IP addresses, CIDR ranges, or the `loopback`, `linklocal` and
+   * `uniquelocal` presets (see Express's "trust proxy" setting). Defaults to
+   * those three presets, plus the rate limit bypass IPs.
+   */
+  trustedProxies?: string[]
 }
 
 export type DatabaseConfig = {
@@ -405,12 +461,14 @@ export type DatabaseConfig = {
   sequencerDbLoc: string
   didCacheDbLoc: string
   disableWalAutoCheckpoint: boolean
+  synchronousFull: boolean
 }
 
 export type ActorStoreConfig = {
   directory: string
   cacheSize: number
   disableWalAutoCheckpoint: boolean
+  synchronousFull: boolean
 }
 
 export type S3BlobstoreConfig = {
@@ -420,6 +478,7 @@ export type S3BlobstoreConfig = {
   endpoint?: string
   forcePathStyle?: boolean
   uploadTimeoutMs?: number
+  requestTimeoutMs?: number
   credentials?: {
     accessKeyId: string
     secretAccessKey: string
@@ -434,6 +493,11 @@ export type DiskBlobstoreConfig = {
 
 export type IdentityConfig = {
   plcUrl: string
+  /**
+   * Bounds each individual identity resolution attempt. Note that
+   * `safeFetch`'s own 10s timeout acts as an upper backstop, so values above
+   * 10s are effectively capped.
+   */
   resolverTimeout: number
   cacheStaleTTL: number
   cacheMaxTTL: number
@@ -444,19 +508,42 @@ export type IdentityConfig = {
 }
 
 export type EntrywayConfig = {
+  /**
+   * The entryway's public URL, which is also the OAuth issuer and the
+   * authorization server this PDS advertises.
+   */
   url: string
+  /**
+   * Where this PDS sends its own requests to the entryway. Defaults to
+   * {@link url}; differs when those requests go through a local proxy, e.g.
+   * one that adds mTLS.
+   */
+  apiUrl: string
   did: string
   jwtPublicKeyHex: string
   plcRotationKey: string
+  requireServiceAuth: boolean
 }
 
 export type FetchConfig = {
   disableSsrfProtection: boolean
+  /**
+   * Resolve the hostnames of user provided urls with `dns.lookup` (e.g.
+   * through `/etc/hosts`) instead of querying DNS through a `dns.Resolver`.
+   * As each `dns.lookup` call holds a libuv threadpool thread until the
+   * system resolver gives up, they run one at a time: a host whose nameservers
+   * don't answer then delays the resolution of others rather than stall the
+   * process. Ignored when {@link disableSsrfProtection} is set, as plain
+   * `dns.lookup` is then used.
+   */
+  useSystemDnsLookup: boolean
   maxResponseSize: number
 }
 
 export type ProxyConfig = {
   disableSsrfProtection: boolean
+  /** @see {@link FetchConfig.useSystemDnsLookup} */
+  useSystemDnsLookup: boolean
   allowHTTP2: boolean
   headersTimeout: number
   bodyTimeout: number
@@ -477,9 +564,33 @@ export type OAuthConfig = {
   issuer: string
   provider?: {
     hcaptcha?: HcaptchaConfig
-    branding: BrandingInput
+    branding: BrandingConfig
     trustedClients?: string[]
   }
+}
+
+const SPACES_MIGRATION_STATES = ['disabled', 'enabled', 'complete'] as const
+
+/**
+ * - `enabled`: migration workers run.
+ * - `disabled`: they are paused; everything else is as when enabled.
+ * - `complete`: the operator says every account is migrated. Workers don't
+ *   run, and code may assume every account's KEM key is published, as long
+ *   as a wrong `complete` can only refuse requests, never corrupt data.
+ */
+export type SpacesMigrationState = (typeof SPACES_MIGRATION_STATES)[number]
+
+const isSpacesMigrationState = (state: string): state is SpacesMigrationState =>
+  (SPACES_MIGRATION_STATES as readonly string[]).includes(state)
+
+export type SpacesMigrationConfig = {
+  state: SpacesMigrationState
+  /** The pause between publishing one account's KEM key and the next. */
+  publishIntervalMs: number
+  /** The window over which hosts spread the start of publishing. */
+  jitterWindowMs: number
+  /** The pause between sweeping one account's store and the next. */
+  sweepIntervalMs: number
 }
 
 export type LexiconResolverConfig = {
@@ -499,6 +610,7 @@ export type InvitesConfig =
 export type EmailConfig = {
   smtpUrl: string
   fromAddress: string
+  disableConfirmationLink: boolean
 }
 
 export type SubscriptionConfig = {
@@ -516,6 +628,11 @@ export type RateLimitsConfig =
       enabled: true
       bypassKey?: string
       bypassIps?: string[]
+      /**
+       * Drop the PDS's own per-IP rate limits, for when an upstream proxy
+       * enforces them. Per-account rate limits still apply.
+       */
+      disableIpLimits?: boolean
     }
   | { enabled: false }
 
@@ -523,6 +640,40 @@ export type BksyAppViewConfig = {
   url: string
   did: string
   cdnUrlPattern?: string
+  /**
+   * Maximum requests per second to the configured AppView, per PDS process
+   * (PDS_BSKY_APP_VIEW_MAX_REQUESTS_PER_SECOND). Defaults to 0 (no limit).
+   * Requests over the limit wait in a bounded queue.
+   */
+  maxRequestsPerSecond: number
+  /**
+   * Maximum requests in flight to the configured AppView, per PDS process
+   * (PDS_BSKY_APP_VIEW_MAX_CONCURRENT_REQUESTS). Defaults to 0 (no limit).
+   * Requests over the cap wait in the same queue as requests over the rate.
+   *
+   * A slot is held until response headers arrive. Proxied requests with
+   * streamed bodies release their slot before sending, so slow clients
+   * cannot hold up other requests.
+   */
+  maxConcurrentRequests: number
+  /**
+   * Most requests this PDS process holds waiting for the rate or the
+   * concurrency cap (PDS_BSKY_APP_VIEW_MAX_QUEUED_REQUESTS). Default 1500.
+   * 0 means no queue: a request that cannot be sent at once is answered 429.
+   * The queue is bounded so that a surge is shed with 429 instead of growing
+   * memory and client wait times without limit.
+   */
+  maxQueuedRequests: number
+  /**
+   * Longest time, in milliseconds, a request may wait in the queue before it
+   * is sent (PDS_BSKY_APP_VIEW_MAX_QUEUE_MS); after that it is answered 429.
+   * Defaults to 5000. 0 means never wait: a request that
+   * cannot be sent at once is answered 429. Per PDS process, like the queue.
+   *
+   * This is separate from PDS_PROXY_HEADERS_TIMEOUT, which bounds the wait
+   * for the AppView's response after the request has been sent.
+   */
+  maxQueueMs: number
 }
 
 export type ModServiceConfig = {

@@ -1,61 +1,47 @@
 import assert from 'node:assert'
 import { once } from 'node:events'
-import { Server, createServer } from 'node:http'
-import { AddressInfo } from 'node:net'
-import express, { Application } from 'express'
-import { AppBskyUnspeccedGetTrendsSkeleton, AtpAgent, ids } from '@atproto/api'
-import { SeedClient, TestNetwork } from '@atproto/dev-env'
-import { Users, trendsSeed } from '../seed/get-trends'
+import { type Server, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import express, { type Application } from 'express'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { describe, expect } from 'vitest'
+import { type AppBskyUnspeccedGetTrendsSkeleton, ids } from '@atproto/api'
+import { networkTest } from '../_fixtures.js'
+import { trendsSeed } from '../seed/get-trends.js'
+
+const it = networkTest
+  .extend('mockTrendServer', { scope: 'file' }, async ({}, { onCleanup }) => {
+    await using stack = new AsyncDisposableStack()
+    const mockTrendServer = stack.use(new MockTrendsServer())
+    await mockTrendServer.listen()
+    const cleanup = stack.move()
+    onCleanup(() => cleanup.disposeAsync())
+    return mockTrendServer
+  })
+  .extend('networkOptions', { scope: 'file' }, ({ mockTrendServer }) => ({
+    bsky: {
+      irisUrl: mockTrendServer.url,
+    },
+  }))
+  .extend('users', { scope: 'file' }, async ({ network, mockTrendServer }) => {
+    const { users } = await trendsSeed(network.getSeedClient())
+    mockTrendServer.mockedTrendSkeletons.set('a', {
+      topic: 'a',
+      displayName: 'A',
+      link: '/test',
+      startedAt: new Date().toISOString(),
+      postCount: 3,
+      dids: [users.posterA.did, users.posterB.did, users.posterC.did],
+    })
+    return users
+  })
 
 describe('getTrends', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-  let users: Users
-  let mockTrendServer: MockTrendsServer
-
-  beforeAll(async () => {
-    mockTrendServer = new MockTrendsServer()
-    await mockTrendServer.listen()
-
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_tests_get_trends_test_b',
-      bsky: {
-        topicsUrl: mockTrendServer.url,
-        topicsApiKey: 'test',
-      },
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-
-    const result = await trendsSeed(sc)
-    users = result.users
-
-    await network.processAll()
-  })
-
-  afterAll(async () => {
-    await network.close()
-    await mockTrendServer.stop()
-  })
+  it.beforeEach(({ network }) => network.processAll())
 
   describe(`basic handling`, () => {
-    beforeAll(() => {
-      mockTrendServer.mockedTrendSkeletons.set('a', {
-        topic: 'a',
-        displayName: 'A',
-        link: '/test',
-        startedAt: new Date().toISOString(),
-        postCount: 3,
-        dids: [users.posterA.did, users.posterB.did, users.posterC.did],
-      })
-    })
-
-    afterAll(() => {
-      mockTrendServer.mockedTrendSkeletons.delete('a')
-    })
-
-    it(`returns all users for non-blocked user`, async () => {
+    it(`returns all users for non-blocked user`, async ({ network, users }) => {
+      const agent = network.bsky.getAgent()
       const { data } = await agent.app.bsky.unspecced.getTrends(undefined, {
         headers: await network.serviceHeaders(
           users.viewer.did,
@@ -73,7 +59,8 @@ describe('getTrends', () => {
       ])
     })
 
-    it(`does not return user blocked by viewer`, async () => {
+    it(`does not return user blocked by viewer`, async ({ network, users }) => {
+      const agent = network.bsky.getAgent()
       const { data } = await agent.app.bsky.unspecced.getTrends(undefined, {
         headers: await network.serviceHeaders(
           users.viewerBlocker.did,
@@ -92,9 +79,10 @@ describe('getTrends', () => {
   })
 })
 
-class MockTrendsServer {
+class MockTrendsServer implements AsyncDisposable {
   app: Application
   server: Server
+  terminator: HttpTerminator
 
   mockedTrendSkeletons = new Map<
     string,
@@ -104,6 +92,9 @@ class MockTrendsServer {
   constructor() {
     this.app = this.createApp()
     this.server = createServer(this.app)
+    this.terminator = createHttpTerminator({
+      server: this.server,
+    })
   }
 
   async listen(port?: number) {
@@ -112,8 +103,11 @@ class MockTrendsServer {
   }
 
   async stop() {
-    this.server.close()
-    await once(this.server, 'close')
+    await this.terminator.terminate()
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.stop()
   }
 
   get url() {

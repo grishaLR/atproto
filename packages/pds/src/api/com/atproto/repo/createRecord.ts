@@ -3,18 +3,18 @@ import { InvalidRecordKeyError } from '@atproto/syntax'
 import {
   AuthRequiredError,
   InvalidRequestError,
-  Server,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
-import { dbLogger } from '../../../../logger'
+import { dbLogger } from '../../../../logger.js'
 import {
   BadCommitSwapError,
-  InvalidRecordError,
-  PreparedCreate,
+  type PreparedCreate,
   prepareCreate,
   prepareDelete,
-} from '../../../../repo'
+} from '../../../../repo/index.js'
+import { recordWriteInputOptions } from '../../../record-input.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(com.atproto.repo.createRecord, {
@@ -44,6 +44,10 @@ export default function (server: Server, ctx: AppContext) {
         calcPoints: () => 3,
       },
     ],
+    opts: {
+      jsonLimit: 1_000_000,
+      inputProcessingOptions: recordWriteInputOptions(1),
+    },
     handler: async ({ input, auth }) => {
       const { repo, collection, rkey, record, swapCommit, validate } =
         input.body
@@ -77,9 +81,6 @@ export default function (server: Server, ctx: AppContext) {
           validate,
         })
       } catch (err) {
-        if (err instanceof InvalidRecordError) {
-          throw new InvalidRequestError(err.message)
-        }
         if (err instanceof InvalidRecordKeyError) {
           throw new InvalidRequestError(err.message)
         }

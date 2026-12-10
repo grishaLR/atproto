@@ -1,18 +1,22 @@
 import { HOUR, MINUTE } from '@atproto/common'
-import { l } from '@atproto/lex'
+import { isAtprotoDid, isAtprotoDidRefAbsolute } from '@atproto/did'
+import type { l } from '@atproto/lex-schema'
 import {
   InvalidRequestError,
-  Server,
+  type Server,
   createServiceJwt,
 } from '@atproto/xrpc-server'
 import {
   AuthScope,
   isAccessPrivileged,
   isTakendown,
-} from '../../../../auth-scope'
-import { AppContext } from '../../../../context'
+} from '../../../../auth-scope.js'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
-import { PRIVILEGED_METHODS, PROTECTED_METHODS } from '../../../../pipethrough'
+import {
+  isPrivilegedMethod,
+  isProtectedMethod,
+} from '../../../../pipethrough.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(com.atproto.server.getServiceAuth, {
@@ -31,6 +35,12 @@ export default function (server: Server, ctx: AppContext) {
       // @NOTE "exp" is expressed in seconds since epoch, not milliseconds
       const { aud, exp, lxm = null } = params
 
+      if (!isAtprotoDid(aud) && !isAtprotoDidRefAbsolute(aud)) {
+        throw new InvalidRequestError(
+          'aud must be a valid atproto DID or did#serviceId reference',
+        )
+      }
+
       // Takendown accounts should not be able to generate service auth tokens except for methods necessary for account migration
       if (auth.credentials.type === 'access') {
         // @NOTE We should probably use "ForbiddenError" here. Using
@@ -46,7 +56,7 @@ export default function (server: Server, ctx: AppContext) {
         // set in "authorize" method above.
         if (
           lxm != null &&
-          PRIVILEGED_METHODS.has(lxm) &&
+          isPrivilegedMethod(lxm) &&
           !isAccessPrivileged(auth.credentials.scope)
         ) {
           throw new InvalidRequestError(
@@ -75,7 +85,7 @@ export default function (server: Server, ctx: AppContext) {
         }
       }
 
-      if (lxm && PROTECTED_METHODS.has(lxm)) {
+      if (lxm && isProtectedMethod(lxm)) {
         throw new InvalidRequestError(
           `cannot request a service auth token for the following protected method: ${lxm}`,
         )

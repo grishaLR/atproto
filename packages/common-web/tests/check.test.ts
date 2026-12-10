@@ -1,5 +1,6 @@
+import { describe, expect, it } from 'vitest'
 import { ZodError } from 'zod'
-import { check } from '../src/index'
+import { check } from '../src/index.js'
 
 describe('check', () => {
   describe('is', () => {

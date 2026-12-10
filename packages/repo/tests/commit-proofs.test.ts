@@ -1,8 +1,9 @@
+import { describe, expect, it } from 'vitest'
 import { parseCid } from '@atproto/lex-data'
-import { BlockMap } from '../src'
-import { MST } from '../src/mst'
-import { MemoryBlockstore } from '../src/storage'
-import fixtures from './commit-proof-fixtures.json'
+import { BlockMap } from '../src/index.js'
+import { MST } from '../src/mst/index.js'
+import { MemoryBlockstore } from '../src/storage/index.js'
+import fixtures from './commit-proof-fixtures.json' with { type: 'json' }
 
 describe('commit proofs', () => {
   for (const fixture of fixtures) {
@@ -30,7 +31,10 @@ describe('commit proofs', () => {
       const proofs = await Promise.all(
         [...adds, ...dels].map((key) => mst.getCoveringProof(key)),
       )
-      const proof = proofs.reduce((acc, cur) => acc.addMap(cur), new BlockMap())
+      const proof = proofs.reduce(
+        (acc, cur) => acc.addBlocks(cur),
+        new BlockMap(),
+      )
       const blocksInProof = fixture.blocksInProof.map(parseCid)
       for (const cid of blocksInProof) {
         expect(proof.has(cid)).toBe(true)

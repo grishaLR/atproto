@@ -1,13 +1,14 @@
 import { once } from 'node:events'
-import http from 'node:http'
-import { AddressInfo } from 'node:net'
+import type http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import * as plc from '@did-plc/lib'
 import express from 'express'
-import AtpAgent from '@atproto/api'
-import { Keypair } from '@atproto/crypto'
-import { TestNetworkNoAppView } from '@atproto/dev-env'
-import { LexiconDocument } from '@atproto/lex-document'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { describe, expect } from 'vitest'
+import type { Keypair } from '@atproto/crypto'
+import type { LexiconDocument } from '@atproto/lex-document'
+import { noAppViewTest } from '../_fixtures.js'
 
 const lexicons = [
   {
@@ -64,26 +65,24 @@ const lexicons = [
   },
 ] as const satisfies LexiconDocument[]
 
-describe('proxy header', () => {
-  let network: TestNetworkNoAppView
-  let alice: AtpAgent
+const serviceId = 'proxy_test'
 
-  let proxyServer: ProxyServer
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'proxy_catchall',
-    })
-
-    const serviceId = 'proxy_test'
-
-    proxyServer = await ProxyServer.create(
-      network.pds.ctx.plcClient,
-      network.pds.ctx.plcRotationKey,
-      serviceId,
-    )
-
-    alice = network.pds.getAgent().withProxy(serviceId, proxyServer.did)
+const it = noAppViewTest
+  .extend(
+    'proxyServer',
+    { scope: 'file' },
+    async ({ network }, { onCleanup }) => {
+      const proxyServer = await ProxyServer.create(
+        network.pds.ctx.plcClient,
+        network.pds.ctx.plcRotationKey,
+        serviceId,
+      )
+      onCleanup(() => proxyServer.close())
+      return proxyServer
+    },
+  )
+  .extend('alice', { scope: 'file' }, async ({ network, proxyServer }) => {
+    const alice = network.pds.getAgent().withProxy(serviceId, proxyServer.did)
 
     for (const lex of lexicons) alice.lex.add(lex)
 
@@ -93,14 +92,11 @@ describe('proxy header', () => {
       password: 'alice-pass',
     })
     await network.processAll()
+    return alice
   })
 
-  afterAll(async () => {
-    await proxyServer?.close()
-    await network?.close()
-  })
-
-  it('rejects when upstream unavailable', async () => {
+describe('proxy header', () => {
+  it('rejects when upstream unavailable', async ({ network, alice }) => {
     const serviceId = 'foo_bar'
 
     const proxyServer = await ProxyServer.create(
@@ -120,19 +116,19 @@ describe('proxy header', () => {
     )
   })
 
-  it('successfully proxies requests', async () => {
+  it('successfully proxies requests', async ({ alice }) => {
     await expect(alice.call('com.example.ok')).resolves.toMatchObject({
       data: { foo: 'ok' },
       success: true,
     })
   })
 
-  it('handles cancelled upstream requests', async () => {
+  it('handles cancelled upstream requests', async ({ alice }) => {
     await expect(alice.call('com.example.abort')).rejects.toThrow('terminated')
   })
 
-  it('handles failing upstream requests', async () => {
-    await expect(alice.call('com.example.error')).rejects.toThrowError(
+  it('handles failing upstream requests', async ({ alice }) => {
+    await expect(alice.call('com.example.error')).rejects.toThrow(
       expect.objectContaining({
         status: 502,
         error: 'FooBar',
@@ -141,7 +137,7 @@ describe('proxy header', () => {
     )
   })
 
-  it('handles cancelled downstream requests', async () => {
+  it('handles cancelled downstream requests', async ({ alice }) => {
     const ac = new AbortController()
 
     setTimeout(() => ac.abort(), 20)
@@ -158,10 +154,14 @@ describe('proxy header', () => {
 })
 
 class ProxyServer {
+  private terminator: HttpTerminator
+
   constructor(
-    private server: http.Server,
+    server: http.Server,
     public did: string,
-  ) {}
+  ) {
+    this.terminator = createHttpTerminator({ server })
+  }
 
   static async create(
     plcClient: plc.Client,
@@ -217,7 +217,8 @@ class ProxyServer {
       res.status(500).json({ error: 'FooBar', message: 'My message' })
     })
 
-    const server = app.listen(0)
+    await using stack = new AsyncDisposableStack()
+    const server = stack.use(app.listen(0))
     server.keepAliveTimeout = 30 * 1000
     server.headersTimeout = 35 * 1000
     await once(server, 'listening')
@@ -241,15 +242,17 @@ class ProxyServer {
     )
     const did = await plc.didForCreateOp(plcOp)
     await plcClient.sendOperation(did, plcOp)
-    return new ProxyServer(server, did)
+    const proxyServer = new ProxyServer(server, did)
+    // The instance closes the server from here on.
+    stack.move()
+    return proxyServer
   }
 
   async close() {
-    await new Promise<void>((resolve, reject) => {
-      this.server.close((err) => {
-        if (err) reject(err)
-        else resolve()
-      })
-    })
+    await this.terminator.terminate()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
   }
 }

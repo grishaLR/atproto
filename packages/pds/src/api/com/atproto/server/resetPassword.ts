@@ -1,21 +1,17 @@
 import { MINUTE } from '@atproto/common'
 import {
   InvalidRequestError,
-  MethodRateLimit,
-  Server,
+  type MethodRateLimit,
+  type Server,
 } from '@atproto/xrpc-server'
-import { NEW_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt'
-import { AppContext } from '../../../../context'
+import { NEW_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt.js'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
 
 export default function (server: Server, ctx: AppContext) {
   const { entrywayClient } = ctx
 
-  const rateLimit: MethodRateLimit<
-    void,
-    com.atproto.server.resetPassword.$Params,
-    com.atproto.server.resetPassword.$Input
-  > = [
+  const rateLimit: MethodRateLimit = [
     {
       durationMs: 5 * MINUTE,
       points: 50,

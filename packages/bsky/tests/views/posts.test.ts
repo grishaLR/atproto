@@ -1,60 +1,51 @@
+import { describe, expect } from 'vitest'
 import {
-  AppBskyEmbedRecord,
-  AppBskyEmbedRecordWithMedia,
-  AppBskyEmbedVideo,
-  AppBskyFeedPost,
-  AtpAgent,
-  Un$Typed,
+  AppBskyEmbedGallery,
+  type AppBskyEmbedRecord,
+  type AppBskyEmbedRecordWithMedia,
+  type AppBskyEmbedVideo,
+  type AppBskyFeedPost,
+  type Un$Typed,
   ids,
 } from '@atproto/api'
-import { SeedClient, TestNetwork, basicSeed } from '@atproto/dev-env'
-import { forSnapshot, stripViewerFromPost } from '../_util'
+import { assetPath, basicSeed } from '@atproto/dev-env'
+import { networkTestWithSeed } from '../_fixtures.js'
+import { forSnapshot, stripViewerFromPost } from '../_util.js'
+
+const it = networkTestWithSeed(async (sc) => {
+  const { network } = sc
+  await basicSeed(sc)
+
+  await sc.createAccount('eve', {
+    handle: 'eve.test',
+    email: 'eve@eve.com',
+    password: 'hunter2',
+  })
+  await sc.post(sc.dids.eve, 'post will go down')
+
+  await sc.createAccount('frankie', {
+    handle: 'frankie.test',
+    email: 'frankie@frankie.com',
+    password: 'hunter2',
+  })
+  await sc.post(sc.dids.frankie, 'account will go down')
+
+  await network.processAll()
+
+  await network.bsky.ctx.dataplane.takedownRecord({
+    recordUri: sc.posts[sc.dids.eve][0].ref.uriStr,
+  })
+
+  await network.bsky.ctx.dataplane.takedownActor({
+    did: sc.dids.frankie,
+  })
+})
 
 describe('pds posts views', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let pdsAgent: AtpAgent
-  let sc: SeedClient
+  it.beforeEach(({ network }) => network.processAll())
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_posts',
-    })
-    agent = network.bsky.getAgent()
-    pdsAgent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-
-    await sc.createAccount('eve', {
-      handle: 'eve.test',
-      email: 'eve@eve.com',
-      password: 'hunter2',
-    })
-    await sc.post(sc.dids.eve, 'post will go down')
-
-    await sc.createAccount('frankie', {
-      handle: 'frankie.test',
-      email: 'frankie@frankie.com',
-      password: 'hunter2',
-    })
-    await sc.post(sc.dids.frankie, 'account will go down')
-
-    await network.processAll()
-
-    await network.bsky.ctx.dataplane.takedownRecord({
-      recordUri: sc.posts[sc.dids.eve][0].ref.uriStr,
-    })
-
-    await network.bsky.ctx.dataplane.takedownActor({
-      did: sc.dids.frankie,
-    })
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('fetches posts', async () => {
+  it('fetches posts', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const uris = [
       sc.posts[sc.dids.alice][0].ref.uriStr,
       sc.posts[sc.dids.alice][1].ref.uriStr,
@@ -77,7 +68,8 @@ describe('pds posts views', () => {
     expect(forSnapshot(posts.data.posts)).toMatchSnapshot()
   })
 
-  it(`omits not-found posts`, async () => {
+  it(`omits not-found posts`, async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     // This is a valid post AT-URI (from a prod post), but it shouldn't exist in the test env.
     const badPostUri =
       'at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.post/3m5yqexldn22q'
@@ -102,7 +94,8 @@ describe('pds posts views', () => {
     expect(posts.data.posts.map((p) => p.uri).includes(badPostUri)).toBe(false)
   })
 
-  it(`omits taken-down posts`, async () => {
+  it(`omits taken-down posts`, async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     // Taken-down post.
     const badPostUri = sc.posts[sc.dids.eve][0].ref.uriStr
 
@@ -126,7 +119,8 @@ describe('pds posts views', () => {
     expect(posts.data.posts.map((p) => p.uri).includes(badPostUri)).toBe(false)
   })
 
-  it(`omits posts by taken-down accounts`, async () => {
+  it(`omits posts by taken-down accounts`, async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     // Taken-down account.
     const badPostUri = sc.posts[sc.dids.frankie][0].ref.uriStr
 
@@ -150,7 +144,8 @@ describe('pds posts views', () => {
     expect(posts.data.posts.map((p) => p.uri).includes(badPostUri)).toBe(false)
   })
 
-  it('fetches posts unauthed', async () => {
+  it('fetches posts unauthed', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const uris = [
       sc.posts[sc.dids.alice][0].ref.uriStr,
       sc.posts[sc.dids.alice][1].ref.uriStr,
@@ -176,7 +171,8 @@ describe('pds posts views', () => {
     expect(unauthed.data.posts).toEqual(stripped)
   })
 
-  it('handles repeat uris', async () => {
+  it('handles repeat uris', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
     const uris = [
       sc.posts[sc.dids.alice][0].ref.uriStr,
       sc.posts[sc.dids.alice][0].ref.uriStr,
@@ -196,7 +192,9 @@ describe('pds posts views', () => {
     expect(receivedUris).toEqual(expected)
   })
 
-  it('allows for creating posts with tags', async () => {
+  it('allows for creating posts with tags', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
     const post: Un$Typed<AppBskyFeedPost.Record> = {
       text: 'hello world',
       tags: ['javascript', 'hehe'],
@@ -218,7 +216,9 @@ describe('pds posts views', () => {
     expect(data.posts[0].record.tags).toEqual(['javascript', 'hehe'])
   })
 
-  it('embeds video.', async () => {
+  it('embeds video.', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
     const { data: video } = await pdsAgent.api.com.atproto.repo.uploadBlob(
       Buffer.from('notarealvideo'),
       {
@@ -246,7 +246,9 @@ describe('pds posts views', () => {
     expect(forSnapshot(data.posts[0])).toMatchSnapshot()
   })
 
-  it('embeds video with record.', async () => {
+  it('embeds video with record.', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
     const { data: video } = await pdsAgent.api.com.atproto.repo.uploadBlob(
       Buffer.from('notarealvideo'),
       {
@@ -289,5 +291,147 @@ describe('pds posts views', () => {
     const { data } = await agent.app.bsky.feed.getPosts({ uris: [uri] })
     expect(data.posts.length).toBe(1)
     expect(forSnapshot(data.posts[0])).toMatchSnapshot()
+  })
+
+  it('embeds gallery.', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
+    const img1 = await sc.uploadFile(
+      sc.dids.alice,
+      assetPath('key-landscape-small.jpg'),
+      'image/jpeg',
+    )
+    const img2 = await sc.uploadFile(
+      sc.dids.alice,
+      assetPath('key-portrait-small.jpg'),
+      'image/jpeg',
+    )
+    const { uri } = await pdsAgent.api.app.bsky.feed.post.create(
+      { repo: sc.dids.alice },
+      {
+        text: 'gallery',
+        createdAt: new Date().toISOString(),
+        embed: {
+          $type: 'app.bsky.embed.gallery',
+          items: [
+            {
+              $type: 'app.bsky.embed.gallery#image',
+              image: img1.image,
+              alt: 'landscape',
+              aspectRatio: { width: 4, height: 3 },
+            },
+            {
+              $type: 'app.bsky.embed.gallery#image',
+              image: img2.image,
+              alt: 'portrait',
+              aspectRatio: { width: 3, height: 4 },
+            },
+          ],
+        } satisfies AppBskyEmbedGallery.Main,
+      },
+      sc.getHeaders(sc.dids.alice),
+    )
+    await network.processAll()
+    const { data } = await agent.app.bsky.feed.getPosts({ uris: [uri] })
+    expect(data.posts.length).toBe(1)
+    expect(forSnapshot(data.posts[0])).toMatchSnapshot()
+  })
+
+  it('embeds gallery with record.', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
+    const img = await sc.uploadFile(
+      sc.dids.alice,
+      assetPath('key-landscape-small.jpg'),
+      'image/jpeg',
+    )
+    const embedRecord = await pdsAgent.api.app.bsky.feed.post.create(
+      { repo: sc.dids.alice },
+      {
+        text: 'embedded',
+        createdAt: new Date().toISOString(),
+      },
+      sc.getHeaders(sc.dids.alice),
+    )
+    const { uri } = await pdsAgent.api.app.bsky.feed.post.create(
+      { repo: sc.dids.alice },
+      {
+        text: 'gallery + record',
+        createdAt: new Date().toISOString(),
+        embed: {
+          $type: 'app.bsky.embed.recordWithMedia',
+          record: {
+            record: {
+              uri: embedRecord.uri,
+              cid: embedRecord.cid,
+            },
+          } satisfies AppBskyEmbedRecord.Main,
+          media: {
+            $type: 'app.bsky.embed.gallery',
+            items: [
+              {
+                $type: 'app.bsky.embed.gallery#image',
+                image: img.image,
+                alt: 'landscape',
+                aspectRatio: { width: 4, height: 3 },
+              },
+            ],
+          } satisfies AppBskyEmbedGallery.Main,
+        } satisfies AppBskyEmbedRecordWithMedia.Main,
+      },
+      sc.getHeaders(sc.dids.alice),
+    )
+    await network.processAll()
+    const { data } = await agent.app.bsky.feed.getPosts({ uris: [uri] })
+    expect(data.posts.length).toBe(1)
+    expect(forSnapshot(data.posts[0])).toMatchSnapshot()
+  })
+
+  it('truncates gallery view to soft limit of 10 items.', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
+    const img = await sc.uploadFile(
+      sc.dids.alice,
+      assetPath('key-landscape-small.jpg'),
+      'image/jpeg',
+    )
+    const items: AppBskyEmbedGallery.Main['items'] = Array.from(
+      { length: 11 },
+      (_, i) => ({
+        $type: 'app.bsky.embed.gallery#image',
+        image: img.image,
+        alt: `item ${i}`,
+        aspectRatio: { width: 4, height: 3 },
+      }),
+    )
+    const { uri } = await pdsAgent.api.app.bsky.feed.post.create(
+      { repo: sc.dids.alice },
+      {
+        text: 'oversize gallery',
+        createdAt: new Date().toISOString(),
+        embed: {
+          $type: 'app.bsky.embed.gallery',
+          items,
+        } satisfies AppBskyEmbedGallery.Main,
+      },
+      sc.getHeaders(sc.dids.alice),
+    )
+    await network.processAll()
+    const { data } = await agent.app.bsky.feed.getPosts({ uris: [uri] })
+    expect(data.posts.length).toBe(1)
+    const embed = data.posts[0].embed
+    if (!embed || !AppBskyEmbedGallery.isView(embed)) {
+      throw new Error('expected gallery view')
+    }
+    expect(embed.items).toHaveLength(10)
+    // Verify the AppView keeps the head of the items list (not the tail).
+    embed.items.forEach((item, i) => {
+      if (AppBskyEmbedGallery.isViewImage(item)) {
+        expect(item.alt).toBe(`item ${i}`)
+      }
+    })
   })
 })

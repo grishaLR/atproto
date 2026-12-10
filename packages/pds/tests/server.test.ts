@@ -1,64 +1,31 @@
 import { finished } from 'node:stream/promises'
-import express from 'express'
 import { request } from 'undici'
-import { AtUri, AtpAgent } from '@atproto/api'
+import { describe, expect } from 'vitest'
+import { AtUri } from '@atproto/api'
 import { randomStr } from '@atproto/crypto'
-import { SeedClient, TestNetworkNoAppView } from '@atproto/dev-env'
-import { handler as errorHandler } from '../src/error'
-import { startServer } from './_util'
-import basicSeed from './seeds/basic'
+import { noAppViewTestWithSeed } from './_fixtures.js'
+import basicSeed from './seeds/basic.js'
+
+const it = noAppViewTestWithSeed(basicSeed).extend(
+  'networkOptions',
+  { scope: 'file' },
+  {
+    pds: {
+      version: '0.0.0',
+    },
+  },
+)
 
 describe('server', () => {
-  let network: TestNetworkNoAppView
-  let agent: AtpAgent
-  let sc: SeedClient
-  let alice: string
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'server',
-      pds: {
-        version: '0.0.0',
-      },
-    })
-    agent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-    alice = sc.dids.alice
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('preserves 404s.', async () => {
+  it('preserves 404s.', async ({ network }) => {
     const res = await fetch(`${network.pds.url}/unknown`)
     expect(res.status).toEqual(404)
   })
 
-  it('error handler turns unknown errors into 500s.', async () => {
-    const app = express()
-      .get('/oops', () => {
-        throw new Error('Oops!')
-      })
-      .use(errorHandler)
-
-    const { origin, stop } = await startServer(app)
-    try {
-      const res = await fetch(new URL(`/oops`, origin))
-      expect(res.status).toEqual(500)
-      await expect(res.json()).resolves.toEqual({
-        error: 'InternalServerError',
-        message: 'Internal Server Error',
-      })
-    } finally {
-      await stop()
-    }
-  })
-
-  it('limits size of json input.', async () => {
+  it('limits size of json input.', async ({ network, sc }) => {
+    const { alice } = sc.dids
     const res = await fetch(
-      `${network.pds.url}/xrpc/com.atproto.repo.createRecord`,
+      `${network.pds.url}/xrpc/com.atproto.identity.updateHandle`,
       {
         method: 'POST',
         body: '"' + 'x'.repeat(150 * 1024) + '"', // ~150kb
@@ -76,7 +43,9 @@ describe('server', () => {
     })
   })
 
-  it('compresses large json responses', async () => {
+  it('compresses large json responses', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const { alice } = sc.dids
     // first create a large record
     const record = {
       text: 'blahblabh',
@@ -109,7 +78,8 @@ describe('server', () => {
     expect(res.headers['content-encoding']).toEqual('gzip')
   })
 
-  it('compresses large car file responses', async () => {
+  it('compresses large car file responses', async ({ network, sc }) => {
+    const { alice } = sc.dids
     const url = new URL(`/xrpc/com.atproto.sync.getRepo`, network.pds.url)
     url.searchParams.set('did', alice)
 
@@ -122,7 +92,7 @@ describe('server', () => {
     expect(res.headers['content-encoding']).toEqual('gzip')
   })
 
-  it('does not compress small payloads', async () => {
+  it('does not compress small payloads', async ({ network }) => {
     const url = new URL(`/xrpc/_health`, network.pds.url)
     const res = await request(url, {
       headers: { 'accept-encoding': 'gzip' },
@@ -133,14 +103,33 @@ describe('server', () => {
     expect(res.headers['content-encoding']).toBeUndefined()
   })
 
-  it('healthcheck succeeds when database is available.', async () => {
+  it('healthcheck succeeds when database is available.', async ({
+    network,
+  }) => {
     const res = await fetch(`${network.pds.url}/xrpc/_health`)
     expect(res.status).toEqual(200)
-    await expect(res.json()).resolves.toEqual({ version: '0.0.0' })
+    // Temporary spacesMigration field: removed with the spaces migration path
+    await expect(res.json()).resolves.toEqual({
+      version: '0.0.0',
+      spacesMigration: {
+        publisher: expect.stringMatching(
+          /^(waiting|running|backoff|idle|entryway|disabled)$/,
+        ),
+        total: expect.any(Number),
+        storesMigrated: expect.any(Number),
+        keysPublished: expect.any(Number),
+        unpublishable: expect.any(Number),
+        deactivated: expect.any(Number),
+        failing: expect.any(Number),
+        sweepFailing: expect.any(Number),
+      },
+    })
   })
 
   // @TODO this is hanging for some unknown reason
-  it.skip('healthcheck fails when database is unavailable.', async () => {
+  it.skip('healthcheck fails when database is unavailable.', async ({
+    network,
+  }) => {
     await network.pds.ctx.accountManager.db.close()
 
     const response = await fetch(`${network.pds.url}/xrpc/_health`)

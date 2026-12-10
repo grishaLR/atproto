@@ -1,92 +1,83 @@
-import { EventEmitter, once } from 'node:events'
-import { Selectable } from 'kysely'
-import Mail from 'nodemailer/lib/mailer'
-import { AtpAgent } from '@atproto/api'
+import type { Selectable } from 'kysely'
+import { describe, expect, vi } from 'vitest'
 import { fileExists } from '@atproto/common'
-import { SeedClient, TestNetworkNoAppView } from '@atproto/dev-env'
 import { BlobNotFoundError } from '@atproto/repo'
-import { AppContext } from '../src'
-import {
+import type {
   Account,
+  Actor,
   AppPassword,
   EmailToken,
   RefreshToken,
   RepoRoot,
-} from '../src/account-manager/db'
-import { ServerMailer } from '../src/mailer'
-import { RepoSeq } from '../src/sequencer/db'
-import basicSeed from './seeds/basic'
+  SpacesMigration,
+} from '../src/account-manager/db/index.js'
+import type { AppContext } from '../src/index.js'
+import type { RepoSeq } from '../src/sequencer/db/index.js'
+import type { SpacesMigrationSummary } from '../src/spaces-migration/progress.js'
+import { noAppViewTestWithSeed } from './_fixtures.js'
+import basicSeed from './seeds/basic.js'
+
+const it = noAppViewTestWithSeed(basicSeed)
+  // What the database held once seeded, before the first test.
+  .extend('initialDbContents', { scope: 'file', auto: true }, ({ sc }) =>
+    getDbContents(sc.network.pds.ctx),
+  )
+  .extend(
+    'sendMailMock',
+    { scope: 'file', auto: true },
+    ({ network }, { onCleanup }) => {
+      const sendMailMock = vi
+        .spyOn(network.pds.ctx.mailer.transporter, 'sendMail')
+        .mockImplementation(async () => {})
+      onCleanup(() => sendMailMock.mockRestore())
+      return sendMailMock
+    },
+  )
+  .extend('deletion', { scope: 'file' }, () => ({}) as { token: string })
 
 describe('account deletion', () => {
-  let network: TestNetworkNoAppView
-  let agent: AtpAgent
-  let sc: SeedClient
+  it.beforeEach(({ sendMailMock }) => {
+    // Catch-all: never actually send, but keep recording calls for assertions.
+    sendMailMock.mockClear()
+  })
 
-  let ctx: AppContext
-  let mailer: ServerMailer
-  let initialDbContents: DbContents
-  let updatedDbContents: DbContents
-  const mailCatcher = new EventEmitter()
-  let _origSendMail
+  it('requests account deletion', async ({
+    network,
+    sc,
+    sendMailMock,
+    deletion,
+  }) => {
+    const ctx = network.pds.ctx
+    const agent = network.pds.getAgent()
+    // chose carol because she has blobs
+    const carol = sc.accounts[sc.dids.carol]
+    using sendAccountDeleteMock = vi.spyOn(ctx.mailer, 'sendAccountDelete')
 
-  // chose carol because she has blobs
-  let carol
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'account_deletion',
+    await agent.api.com.atproto.server.requestAccountDelete(undefined, {
+      headers: sc.getHeaders(carol.did),
     })
-    // @ts-expect-error Error due to circular dependency with the dev-env package
-    ctx = network.pds.ctx
-    mailer = ctx.mailer
-    agent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-    carol = sc.accounts[sc.dids.carol]
 
-    // Catch emails for use in tests
-    _origSendMail = mailer.transporter.sendMail
-    mailer.transporter.sendMail = async (opts) => {
-      const result = await _origSendMail.call(mailer.transporter, opts)
-      mailCatcher.emit('mail', opts)
-      return result
-    }
+    expect(sendAccountDeleteMock).toHaveBeenCalledTimes(1)
+    expect(sendMailMock).toHaveBeenCalledTimes(1)
 
-    initialDbContents = await getDbContents(ctx)
-  })
+    const [params] = sendAccountDeleteMock.mock.lastCall!
+    expect(params).toEqual({
+      token: expect.any(String),
+    })
 
-  afterAll(async () => {
-    mailer.transporter.sendMail = _origSendMail
-    await network.close()
-  })
-
-  const getMailFrom = async (promise): Promise<Mail.Options> => {
-    const result = await Promise.all([once(mailCatcher, 'mail'), promise])
-    return result[0][0]
-  }
-
-  const getTokenFromMail = (mail: Mail.Options) =>
-    mail.html?.toString().match(/>([a-z0-9]{5}-[a-z0-9]{5})</i)?.[1]
-
-  let token
-
-  it('requests account deletion', async () => {
-    const mail = await getMailFrom(
-      agent.api.com.atproto.server.requestAccountDelete(undefined, {
-        headers: sc.getHeaders(carol.did),
-      }),
-    )
-
+    const [mail] = sendMailMock.mock.lastCall!
     expect(mail.to).toEqual(carol.email)
+    expect(mail.subject).toBe(
+      `Your Development PDS account deletion code is ${params.token}`,
+    )
     expect(mail.html).toContain('To permanently delete your account')
 
-    token = getTokenFromMail(mail)
-    if (!token) {
-      return expect(token).toBeDefined()
-    }
+    deletion.token = params.token
   })
 
-  it('fails account deletion with a bad token', async () => {
+  it('fails account deletion with a bad token', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const carol = sc.accounts[sc.dids.carol]
     const attempt = agent.api.com.atproto.server.deleteAccount({
       token: '123456',
       did: carol.did,
@@ -95,7 +86,15 @@ describe('account deletion', () => {
     await expect(attempt).rejects.toThrow('Token is invalid')
   })
 
-  it('fails account deletion with a bad password', async () => {
+  it('fails account deletion with a bad password', async ({
+    network,
+    sc,
+    deletion,
+  }) => {
+    const agent = network.pds.getAgent()
+    const carol = sc.accounts[sc.dids.carol]
+    const { token } = deletion
+    expect(token).toBeDefined()
     const attempt = agent.api.com.atproto.server.deleteAccount({
       token,
       did: carol.did,
@@ -104,7 +103,15 @@ describe('account deletion', () => {
     await expect(attempt).rejects.toThrow('Invalid did or password')
   })
 
-  it('deletes account with a valid token & password', async () => {
+  it('deletes account with a valid token & password', async ({
+    network,
+    sc,
+    deletion,
+  }) => {
+    const agent = network.pds.getAgent()
+    const carol = sc.accounts[sc.dids.carol]
+    const { token } = deletion
+    expect(token).toBeDefined()
     // Perform account deletion, including when the account is already "taken down"
     await agent.api.com.atproto.admin.updateSubjectStatus(
       {
@@ -127,7 +134,9 @@ describe('account deletion', () => {
     await network.processAll() // Finish background hard-deletions
   })
 
-  it('no longer lets the user log in', async () => {
+  it('no longer lets the user log in', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const carol = sc.accounts[sc.dids.carol]
     const attempt = agent.api.com.atproto.server.createSession({
       identifier: carol.handle,
       password: carol.password,
@@ -135,8 +144,14 @@ describe('account deletion', () => {
     await expect(attempt).rejects.toThrow('Invalid identifier or password')
   })
 
-  it('no longer store the user account or repo', async () => {
-    updatedDbContents = await getDbContents(ctx)
+  it('no longer store the user account or repo', async ({
+    network,
+    sc,
+    initialDbContents,
+  }) => {
+    const ctx = network.pds.ctx
+    const carol = sc.accounts[sc.dids.carol]
+    const updatedDbContents = await getDbContents(ctx)
     expect(updatedDbContents.repoRoots).toEqual(
       initialDbContents.repoRoots.filter((row) => row.did !== carol.did),
     )
@@ -168,9 +183,27 @@ describe('account deletion', () => {
     expect(updatedDbContents.refreshTokens).toEqual(
       initialDbContents.refreshTokens.filter((row) => row.did !== carol.did),
     )
+    // Born settled, her migration state goes with her actor
+    expect(initialDbContents.kemKeyStates).toContainEqual({
+      did: carol.did,
+      kemKeyState: 'published',
+    })
+    expect(updatedDbContents.kemKeyStates).toEqual(
+      initialDbContents.kemKeyStates.filter((row) => row.did !== carol.did),
+    )
+    expect(updatedDbContents.spacesMigrations).toEqual(
+      initialDbContents.spacesMigrations.filter((row) => row.did !== carol.did),
+    )
+    expect(updatedDbContents.spacesMigrationStats).toEqual({
+      ...initialDbContents.spacesMigrationStats,
+      total: initialDbContents.spacesMigrationStats.total - 1,
+      storesMigrated: initialDbContents.spacesMigrationStats.storesMigrated - 1,
+      keysPublished: initialDbContents.spacesMigrationStats.keysPublished - 1,
+    })
   })
 
-  it('deletes the users actor store', async () => {
+  it('deletes the users actor store', async ({ network, sc }) => {
+    const carol = sc.accounts[sc.dids.carol]
     const carolLoc = await network.pds.ctx.actorStore.getLocation(carol.did)
     const dbExists = await fileExists(carolLoc.dbLocation)
     expect(dbExists).toBe(false)
@@ -180,7 +213,8 @@ describe('account deletion', () => {
     expect(shmExists).toBe(false)
   })
 
-  it('deletes relevant blobs', async () => {
+  it('deletes relevant blobs', async ({ network, sc }) => {
+    const carol = sc.accounts[sc.dids.carol]
     const imgs = sc.posts[carol.did][0].images
     const first = imgs[0].image.ref
     const second = imgs[1].image.ref
@@ -191,38 +225,40 @@ describe('account deletion', () => {
     await expect(attempt2).rejects.toThrow(BlobNotFoundError)
   })
 
-  it('maintains blobs from other actors', async () => {
+  it('maintains blobs from other actors', async ({ network, sc }) => {
     const bobBlobstore = network.pds.ctx.blobstore(sc.dids.bob)
     const [img] = sc.replies[sc.dids.bob][0].images
     const attempt = bobBlobstore.getBytes(img.image.ref)
     await expect(attempt).resolves.toBeDefined()
   })
 
-  it('can delete an empty user', async () => {
+  it('can delete an empty user', async ({ network, sc }) => {
+    const ctx = network.pds.ctx
+    const agent = network.pds.getAgent()
+    using sendAccountDeleteMock = vi.spyOn(ctx.mailer, 'sendAccountDelete')
+
     const eve = await sc.createAccount('eve', {
       handle: 'eve.test',
       email: 'eve@test.com',
       password: 'eve-test',
     })
 
-    const mail = await getMailFrom(
-      agent.api.com.atproto.server.requestAccountDelete(undefined, {
-        headers: sc.getHeaders(eve.did),
-      }),
-    )
+    await agent.api.com.atproto.server.requestAccountDelete(undefined, {
+      headers: sc.getHeaders(eve.did),
+    })
 
-    const token = getTokenFromMail(mail)
-    if (!token) {
-      return expect(token).toBeDefined()
-    }
+    expect(sendAccountDeleteMock).toHaveBeenCalledTimes(1)
+    const [params] = sendAccountDeleteMock.mock.lastCall!
+
     await agent.api.com.atproto.server.deleteAccount({
-      token,
+      token: params.token,
       did: eve.did,
       password: eve.password,
     })
   })
 
-  it('can be performed by an administrator.', async () => {
+  it('can be performed by an administrator.', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
     const ferris = await sc.createAccount('ferris', {
       handle: 'ferris.test',
       email: 'ferris@test.com',
@@ -263,6 +299,9 @@ type DbContents = {
   emailTokens: EmailToken[]
   refreshTokens: RefreshToken[]
   repoSeqs: Selectable<RepoSeq>[]
+  spacesMigrations: Selectable<SpacesMigration>[]
+  kemKeyStates: Pick<Selectable<Actor>, 'did' | 'kemKeyState'>[]
+  spacesMigrationStats: SpacesMigrationSummary
 }
 
 const getDbContents = async (ctx: AppContext): Promise<DbContents> => {
@@ -275,6 +314,9 @@ const getDbContents = async (ctx: AppContext): Promise<DbContents> => {
     emailTokens,
     refreshTokens,
     repoSeqs,
+    spacesMigrations,
+    kemKeyStates,
+    spacesMigrationStats,
   ] = await Promise.all([
     db.db.selectFrom('repo_root').orderBy('did').selectAll().execute(),
     db.db.selectFrom('account').orderBy('did').selectAll().execute(),
@@ -287,6 +329,13 @@ const getDbContents = async (ctx: AppContext): Promise<DbContents> => {
     db.db.selectFrom('email_token').orderBy('token').selectAll().execute(),
     db.db.selectFrom('refresh_token').orderBy('id').selectAll().execute(),
     sequencer.db.db.selectFrom('repo_seq').orderBy('seq').selectAll().execute(),
+    db.db.selectFrom('spaces_migration').orderBy('did').selectAll().execute(),
+    db.db
+      .selectFrom('actor')
+      .select(['did', 'kemKeyState'])
+      .orderBy('did')
+      .execute(),
+    ctx.spacesMigration.progress.summary(),
   ])
 
   return {
@@ -296,5 +345,8 @@ const getDbContents = async (ctx: AppContext): Promise<DbContents> => {
     emailTokens,
     refreshTokens,
     repoSeqs,
+    spacesMigrations,
+    kemKeyStates,
+    spacesMigrationStats,
   }
 }

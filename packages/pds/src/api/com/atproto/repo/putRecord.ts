@@ -1,29 +1,29 @@
 import {
-  LegacyBlobRef,
-  LexMap,
-  TypedBlobRef,
+  type LegacyBlobRef,
+  type LexMap,
+  type TypedBlobRef,
   isLegacyBlobRef,
   parseCid,
 } from '@atproto/lex-data'
-import { AtUri } from '@atproto/syntax'
+import { atUri } from '@atproto/lex-schema'
 import {
   AuthRequiredError,
   InvalidRequestError,
-  Server,
+  type Server,
 } from '@atproto/xrpc-server'
-import { ActorStoreTransactor } from '../../../../actor-store/actor-store-transactor'
-import { AppContext } from '../../../../context'
+import type { ActorStoreTransactor } from '../../../../actor-store/actor-store-transactor.js'
+import type { AppContext } from '../../../../context.js'
 import { app, com } from '../../../../lexicons/index.js'
-import { dbLogger } from '../../../../logger'
+import { dbLogger } from '../../../../logger.js'
 import {
   BadCommitSwapError,
   BadRecordSwapError,
-  InvalidRecordError,
-  PreparedCreate,
-  PreparedUpdate,
+  type PreparedCreate,
+  type PreparedUpdate,
   prepareCreate,
   prepareUpdate,
-} from '../../../../repo'
+} from '../../../../repo/index.js'
+import { recordWriteInputOptions } from '../../../record-input.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(com.atproto.repo.putRecord, {
@@ -53,6 +53,10 @@ export default function (server: Server, ctx: AppContext) {
         calcPoints: () => 2,
       },
     ],
+    opts: {
+      jsonLimit: 1_000_000,
+      inputProcessingOptions: recordWriteInputOptions(1),
+    },
     handler: async ({ auth, input }) => {
       const {
         repo,
@@ -87,7 +91,7 @@ export default function (server: Server, ctx: AppContext) {
         })
       }
 
-      const uri = AtUri.make(did, collection, rkey)
+      const uri = atUri(did, collection, rkey)
       const swapCommitCid = swapCommit ? parseCid(swapCommit) : undefined
       const swapRecordCid =
         typeof swapRecord === 'string' ? parseCid(swapRecord) : swapRecord
@@ -112,17 +116,9 @@ export default function (server: Server, ctx: AppContext) {
             validate,
           }
 
-          let write: PreparedCreate | PreparedUpdate
-          try {
-            write = isUpdate
-              ? await prepareUpdate(writeInfo)
-              : await prepareCreate(writeInfo)
-          } catch (err) {
-            if (err instanceof InvalidRecordError) {
-              throw new InvalidRequestError(err.message)
-            }
-            throw err
-          }
+          const write: PreparedCreate | PreparedUpdate = isUpdate
+            ? await prepareUpdate(writeInfo)
+            : await prepareCreate(writeInfo)
 
           // no-op
           if (current && current.cid === write.cid.toString()) {

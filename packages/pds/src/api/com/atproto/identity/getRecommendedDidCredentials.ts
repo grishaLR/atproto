@@ -1,5 +1,5 @@
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
 
 export default function (server: Server, ctx: AppContext) {
@@ -12,8 +12,10 @@ export default function (server: Server, ctx: AppContext) {
     handler: async ({ auth }) => {
       const requester = auth.credentials.did
       const signingKey = await ctx.actorStore.keypair(requester)
+      const kemKey = await ctx.actorStore.kemKeypair(requester)
       const verificationMethods = {
         atproto: signingKey.did(),
+        ...(kemKey ? { atproto_kem: kemKey.did() } : undefined),
       }
       const account = await ctx.accountManager.getAccount(requester, {
         includeDeactivated: true,

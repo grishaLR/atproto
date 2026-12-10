@@ -1,4 +1,4 @@
-import { ParamValue } from './syntax.js'
+import type { ParamValue } from './syntax.js'
 
 // @NOTE Not types from from '@atproto/lex-document' because we want a readonly
 // version here to prevent accidental mutation.
@@ -18,4 +18,11 @@ export type LexiconPermissionSet = {
   readonly 'title:lang'?: LangMap
   readonly detail?: string
   readonly 'detail:lang'?: LangMap
+}
+
+export type LexiconSpace = {
+  readonly type: 'space'
+  readonly title?: string
+  readonly 'title:lang'?: LangMap
+  readonly collections: readonly string[]
 }

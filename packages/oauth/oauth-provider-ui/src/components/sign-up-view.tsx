@@ -1,37 +1,37 @@
 import { msg } from '@lingui/core/macro'
 import { Trans } from '@lingui/react/macro'
-import { ReactNode, useCallback, useState } from 'react'
+import { useState } from 'react'
+import type { SignUpInput } from '@atproto/oauth-provider-api'
 import { useCustomizationData } from '#/contexts/customization.tsx'
-import { WizardCard } from './forms/wizard-card.tsx'
-import { LayoutTitle } from './layouts/layout-title.tsx'
+import type { WithOptionalLocale } from '#/lib/api.ts'
+import { SignUpWizard } from './forms/sign-up-wizard.tsx'
+import { AuthShell } from './layouts/auth-shell.tsx'
 import {
-  SignUpAccountForm,
-  SignUpAccountFormOutput,
-} from './sign-up-account-form.tsx'
+  type SignUpCredentialsData,
+  SignUpCredentialsForm,
+} from './sign-up-credentials-form.tsx'
 import { SignUpDisclaimer } from './sign-up-disclaimer.tsx'
-import { SignUpHandleForm } from './sign-up-handle-form.tsx'
-import { SignUpHcaptchaForm } from './sign-up-hcaptcha-form.tsx'
-import { HelpCard } from './utils/help-card.tsx'
+import {
+  type SignUpHandleData,
+  SignUpHandleForm,
+} from './sign-up-handle-form.tsx'
+import {
+  type SignUpHcaptchaData,
+  SignUpHcaptchaForm,
+} from './sign-up-hcaptcha-form.tsx'
+
+export type SignUpViewData = WithOptionalLocale<SignUpInput>
 
 export type SignUpViewProps = {
+  rememberDefault?: boolean
   onBack?: () => void
-  backLabel?: ReactNode
-  onValidateNewHandle: (
-    data: { handle: string },
-    signal?: AbortSignal,
-  ) => void | PromiseLike<void>
-  onDone: (
-    data: SignUpAccountFormOutput & {
-      handle: string
-      hcaptchaToken?: string
-    },
-    signal?: AbortSignal,
-  ) => void | PromiseLike<void>
+  onValidateNewHandle: (data: SignUpHandleData) => void | PromiseLike<void>
+  onDone: (data: SignUpViewData) => void | PromiseLike<void>
 }
 
 export function SignUpView({
+  rememberDefault,
   onBack,
-  backLabel,
   onValidateNewHandle,
   onDone,
 }: SignUpViewProps) {
@@ -41,105 +41,114 @@ export function SignUpView({
     inviteCodeRequired = true,
     links,
   } = useCustomizationData()
-  const [credentials, setCredentials] = useState<
-    undefined | SignUpAccountFormOutput
-  >(undefined)
-  const [handle, setHandle] = useState<undefined | string>(undefined)
-  const [hcaptcha, setHcaptcha] = useState<undefined | string>(undefined)
 
-  /**
-   * "false" indicates that the hcaptcha token is invalid (required but not provided)
-   */
-  const hcaptchaToken = hcaptchaSiteKey == null ? undefined : hcaptcha || false
+  // Keep a copy of all every step's form values in case the user changes a step
+  // and goes back to the previous step, allowing to keep the un-submitted
+  // values in the form inputs.
+  const [defaultValues, setDefaultValues] = useState<
+    Partial<SignUpCredentialsData & SignUpHandleData & SignUpHcaptchaData>
+  >({})
 
-  const doDone = useCallback(
-    (signal: AbortSignal) => {
-      if (credentials && handle && hcaptchaToken !== false) {
-        return onDone({ ...credentials, handle, hcaptchaToken }, signal)
-      }
-    },
-    [credentials, handle, hcaptchaToken, onDone],
-  )
+  const updateDefaultValues = (
+    val: Partial<SignUpCredentialsData & SignUpHandleData & SignUpHcaptchaData>,
+  ) => setDefaultValues((old) => ({ ...old, ...val }))
+
+  // @NOTE Only the last step creates the account, so only the last step states
+  // what creating one agrees to. Which step that is depends on whether hCaptcha
+  // is configured, so the wizard decides it (`atLast`) rather than this list.
+  const disclaimer = <SignUpDisclaimer links={links} />
 
   return (
-    <LayoutTitle
+    <AuthShell
       title={msg({ message: 'Sign up' })}
       subtitle={<Trans>We're so excited to have you join us!</Trans>}
     >
-      <WizardCard
-        doneLabel={<Trans>Sign up</Trans>}
+      <SignUpWizard
         onBack={onBack}
-        backLabel={backLabel}
-        onDone={doDone}
+        doneLabel={<Trans>Sign up</Trans>}
+        onDone={([handle, credentials, hcaptcha]: [
+          SignUpHandleData,
+          SignUpCredentialsData,
+          SignUpHcaptchaData | null,
+        ]) => {
+          return onDone({
+            ...credentials,
+            ...handle,
+            hcaptchaToken: hcaptcha?.verify.token,
+          })
+        }}
         steps={[
           // We use the handle input first since the "onValidateNewHandle" check
           // will make it less likely that the actual signup call will fail, and
           // will result in a better user experience, especially if there is an
           // issue with the email address (e.g. already in use).
           {
-            invalid: !handle,
             titleRender: () => <Trans>Choose a username</Trans>,
-            contentRender: ({ prev, prevLabel, next, nextLabel, invalid }) => (
+            contentRender: ({ atLast, prev, prevLabel, next, nextLabel }) => (
               <SignUpHandleForm
                 className="grow"
-                invalid={invalid}
                 domains={availableUserDomains}
-                handle={handle}
-                onHandle={setHandle}
-                prevLabel={prevLabel}
-                onPrev={prev}
-                nextLabel={nextLabel}
-                onNext={async (signal) => {
-                  if (handle) await onValidateNewHandle({ handle }, signal)
-                  if (!signal.aborted) return next(signal)
+                onBack={prev}
+                backLabel={prevLabel}
+                submitLabel={nextLabel}
+                defaultValues={defaultValues}
+                onValues={updateDefaultValues}
+                handler={async (val) => {
+                  updateDefaultValues(val)
+                  await onValidateNewHandle(val)
+                  return next(val)
                 }}
               >
-                <SignUpDisclaimer links={links} />
+                {atLast && disclaimer}
               </SignUpHandleForm>
             ),
           },
           {
-            invalid: !credentials,
             titleRender: () => <Trans>Your account</Trans>,
-            contentRender: ({ prev, prevLabel, next, nextLabel, invalid }) => (
-              <SignUpAccountForm
+            contentRender: ({ atLast, prev, prevLabel, next, nextLabel }) => (
+              <SignUpCredentialsForm
                 className="grow"
-                invalid={invalid}
-                prevLabel={prevLabel}
-                onPrev={prev}
-                nextLabel={nextLabel}
-                onNext={next}
+                onBack={prev}
+                backLabel={prevLabel}
+                submitLabel={nextLabel}
+                defaultValues={defaultValues}
+                onValues={updateDefaultValues}
+                handler={(val) => {
+                  updateDefaultValues(val)
+                  return next(val)
+                }}
                 inviteCodeRequired={inviteCodeRequired}
-                credentials={credentials}
-                onCredentials={setCredentials}
+                rememberDefault={rememberDefault}
               >
-                <SignUpDisclaimer links={links} />
-              </SignUpAccountForm>
+                {atLast && disclaimer}
+              </SignUpCredentialsForm>
             ),
           },
+          // @NOTE We could try without the hCaptcha step and use the
+          // server-side rate limits to enforce captcha when necessary. For now,
+          // we keep the legacy implementation with the hCaptcha step.
           hcaptchaSiteKey != null && {
-            invalid: hcaptchaToken === false,
             titleRender: () => <Trans>Verify you are human</Trans>,
-            contentRender: ({ prev, prevLabel, next, nextLabel, invalid }) => (
+            contentRender: ({ atLast, prev, prevLabel, next, nextLabel }) => (
               <SignUpHcaptchaForm
                 className="grow"
-                invalid={invalid}
                 siteKey={hcaptchaSiteKey}
-                token={hcaptcha}
-                onToken={setHcaptcha}
-                prevLabel={prevLabel}
-                onPrev={prev}
-                nextLabel={nextLabel}
-                onNext={next}
+                onBack={prev}
+                backLabel={prevLabel}
+                submitLabel={nextLabel}
+                defaultValues={defaultValues}
+                onValues={updateDefaultValues}
+                handler={(val) => {
+                  updateDefaultValues(val)
+                  return next(val)
+                }}
               >
-                <SignUpDisclaimer links={links} />
+                {atLast && disclaimer}
               </SignUpHcaptchaForm>
             ),
           },
         ]}
       />
-
-      <HelpCard className="mt-4" links={links} />
-    </LayoutTitle>
+    </AuthShell>
   )
 }

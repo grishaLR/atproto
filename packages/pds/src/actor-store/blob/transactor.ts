@@ -1,25 +1,47 @@
-import crypto from 'node:crypto'
-import stream from 'node:stream'
-import { fromStream as fileTypeFromStream } from 'file-type'
-import PQueue from 'p-queue'
-import { SECOND, cloneStream, streamSize } from '@atproto/common'
+import assert from 'node:assert'
+import type stream from 'node:stream'
 import {
-  BlobRef,
-  Cid,
-  TypedBlobRef,
+  type Duplex,
+  PassThrough,
+  type TransformCallback,
+  pipeline,
+} from 'node:stream'
+import {
+  type FileTypeOptions,
+  FileTypeParser,
+  type FileTypeResult,
+} from 'file-type'
+import PQueue from 'p-queue'
+import { fromStream } from 'strtok3'
+import {
+  HashPassThrough,
+  MaxSizeChecker,
+  SECOND,
+  Tee,
+  chunkArray,
+} from '@atproto/common'
+import {
+  type BlobRef,
+  type Cid,
+  type TypedBlobRef,
   cidForRawHash,
   getBlobCidString,
   parseCid,
 } from '@atproto/lex-data'
-import { BlobNotFoundError, BlobStore, WriteOpAction } from '@atproto/repo'
-import { AtUri, currentDatetimeString } from '@atproto/syntax'
+import { BlobNotFoundError, type BlobStore, WriteOpAction } from '@atproto/repo'
+import {
+  type AtUri,
+  type NsidString,
+  type SpaceRefString,
+  currentDatetimeString,
+} from '@atproto/syntax'
 import { InvalidRequestError } from '@atproto/xrpc-server'
-import { BackgroundQueue } from '../../background'
-import { com } from '../../lexicons/index.js'
-import { blobStoreLogger as log } from '../../logger'
-import { PreparedWrite } from '../../repo/types'
-import { ActorDb, Blob as BlobTable } from '../db'
-import { BlobReader } from './reader'
+import type { BackgroundQueue } from '../../background.js'
+import type { com } from '../../lexicons/index.js'
+import { blobStoreLogger as log } from '../../logger.js'
+import type { PreparedWrite } from '../../repo/types.js'
+import type { ActorDb, Blob as BlobTable } from '../db/index.js'
+import { BlobReader } from './reader.js'
 
 export type BlobMetadata = {
   tempKey: string
@@ -53,21 +75,44 @@ export class BlobTransactor extends BlobReader {
   }
 
   async uploadBlobAndGetMetadata(
-    userSuggestedMime: string,
     blobStream: stream.Readable,
+    fallbackMime: `${string}/${string}` = 'application/octet-stream',
+    maxSize = Infinity,
   ): Promise<BlobMetadata> {
-    const [tempKey, size, sha256, sniffedMime] = await Promise.all([
-      this.blobstore.putTemp(cloneStream(blobStream)),
-      streamSize(cloneStream(blobStream)),
-      sha256Stream(cloneStream(blobStream)),
-      mimeTypeFromStream(cloneStream(blobStream)),
-    ])
+    try {
+      const hashDuplex = new HashPassThrough('sha256')
+      const sizeDuplex = new MaxSizeChecker(maxSize)
+      const typeDuplex = new FileTypePassThrough()
 
-    return {
-      tempKey,
-      size,
-      cid: cidForRawHash(sha256),
-      mimeType: sniffedMime || userSuggestedMime,
+      // @NOTE a pipeline of duplex streams is used to ensure that backpressure
+      // is properly propagated to the input stream. using inputStream.pipe()
+      // with several destinations does **not** propagate backpressure, and
+      // **will** high memory consumption (hash and size duplexes consume the
+      // stream faster than the blobstore can process it).
+      const streams = [blobStream, hashDuplex, sizeDuplex, typeDuplex]
+
+      const blobStoreStream = pipeline(streams, (_err) => {
+        // errors will be propagated to the streams, and handled (rethrown) by
+        // the blobStore.
+      }) as Duplex // pipeline() returns the last stream
+
+      // Start the pipeline by reading its output
+      const tempKey = await this.blobstore.putTemp(blobStoreStream)
+
+      // Fool-proof against faulty blobstore implementations
+      assert(
+        streams.every((s) => s.readableEnded),
+        'blobstore did not fully consume the stream',
+      )
+
+      return {
+        tempKey,
+        size: sizeDuplex.totalSize,
+        cid: cidForRawHash(hashDuplex.digest),
+        mimeType: typeDuplex.fileTypeResult?.mime || fallbackMime,
+      }
+    } finally {
+      blobStream.destroy()
     }
   }
 
@@ -153,7 +198,7 @@ export class BlobTransactor extends BlobReader {
     takedown: com.atproto.admin.defs.StatusAttr,
   ) {
     const takedownRef = takedown.applied
-      ? takedown.ref ?? currentDatetimeString()
+      ? (takedown.ref ?? currentDatetimeString())
       : null
     await this.db.db
       .updateTable('blob')
@@ -191,54 +236,73 @@ export class BlobTransactor extends BlobReader {
     const uris = [...deletes, ...updates].map((w) => w.uri.toString())
     if (uris.length === 0) return
 
-    const deletedRepoBlobs = await this.db.db
+    const dereferenced = await this.db.db
       .deleteFrom('record_blob')
       .where('recordUri', 'in', uris)
       .returning('blobCid')
       .execute()
-    if (deletedRepoBlobs.length === 0) return
 
-    const deletedRepoBlobCids = deletedRepoBlobs.map((row) => row.blobCid)
-    const duplicateCids = await this.db.db
-      .selectFrom('record_blob')
-      .where('blobCid', 'in', deletedRepoBlobCids)
-      .select('blobCid')
-      .execute()
-
-    const newBlobCids = writes
+    const keepCids = writes
       .filter((w) => isUpdate(w) || isCreate(w))
       .flatMap((w) => w.blobs.map((b) => b.ref.toString()))
 
-    const cidsToKeep = [
-      ...newBlobCids,
-      ...duplicateCids.map((row) => row.blobCid),
-    ]
-
-    const cidsToDelete = deletedRepoBlobCids.filter(
-      (cid) => !cidsToKeep.includes(cid),
+    await this.deleteBlobsIfUnreferenced(
+      dereferenced.map((row) => row.blobCid),
+      keepCids,
+      skipBlobStore,
     )
+  }
+
+  // Reachability spans both link tables, so deleting a public record can't
+  // strand the bytes a space record still points at.
+  private async deleteBlobsIfUnreferenced(
+    dereferencedCids: string[],
+    keepCids: string[],
+    skipBlobStore?: boolean,
+  ) {
+    if (dereferencedCids.length === 0) return
+
+    // In chunks: a space can link one blob from more records than SQLite will
+    // bind variables in a single statement.
+    const keep = new Set(keepCids)
+    for (const chunk of chunkArray(dereferencedCids, 500)) {
+      const [stillInRepo, stillInSpaces] = await Promise.all([
+        this.db.db
+          .selectFrom('record_blob')
+          .where('blobCid', 'in', chunk)
+          .select('blobCid')
+          .execute(),
+        this.db.db
+          .selectFrom('space_record_blob')
+          .where('blobCid', 'in', chunk)
+          .select('blobCid')
+          .execute(),
+      ])
+      for (const row of [...stillInRepo, ...stillInSpaces]) {
+        keep.add(row.blobCid)
+      }
+    }
+    const cidsToDelete = dereferencedCids.filter((cid) => !keep.has(cid))
     if (cidsToDelete.length === 0) return
 
-    await this.db.db
-      .deleteFrom('blob')
-      .where('cid', 'in', cidsToDelete)
-      .execute()
-
-    if (!skipBlobStore) {
-      this.db.onCommit(() => {
-        this.backgroundQueue.add(async () => {
-          try {
-            const cids = cidsToDelete.map((cid) => parseCid(cid))
-            await this.blobstore.deleteMany(cids)
-          } catch (err) {
-            log.error(
-              { err, cids: cidsToDelete },
-              'could not delete blobs from blobstore',
-            )
-          }
-        })
-      })
+    for (const chunk of chunkArray(cidsToDelete, 500)) {
+      await this.db.db.deleteFrom('blob').where('cid', 'in', chunk).execute()
     }
+
+    if (skipBlobStore) return
+    this.db.onCommit(() => {
+      this.backgroundQueue.add(async () => {
+        try {
+          const cids = cidsToDelete.map((cid) => parseCid(cid))
+          await this.blobstore.deleteMany(cids)
+        } catch (err) {
+          log.error(
+            { err, cids: cidsToDelete },
+            'could not delete blobs from blobstore',
+          )
+        }
+      })
+    })
   }
 
   async verifyBlobAndMakePermanent(
@@ -316,36 +380,129 @@ export class BlobTransactor extends BlobReader {
       .onConflict((oc) => oc.doNothing())
       .execute()
   }
-}
 
-export class CidNotFound extends Error {
-  cid: Cid
-  constructor(cid: Cid) {
-    super(`cid not found: ${cid.toString()}`)
-    this.cid = cid
+  async associateSpaceBlob(
+    blob: TypedBlobRef,
+    recordUri: AtUri,
+  ): Promise<void> {
+    await this.db.db
+      .insertInto('space_record_blob')
+      .values({
+        blobCid: blob.ref.toString(),
+        recordUri: recordUri.toString(),
+      })
+      .onConflict((oc) => oc.doNothing())
+      .execute()
   }
-}
 
-async function sha256Stream(toHash: stream.Readable): Promise<Uint8Array> {
-  const hash = crypto.createHash('sha256')
-  try {
-    for await (const chunk of toHash) {
-      hash.write(chunk)
+  async deleteDereferencedSpaceBlobs(writes: PreparedWrite[]): Promise<void> {
+    const deletes = writes.filter(isDelete)
+    const updates = writes.filter(isUpdate)
+    const uris = [...deletes, ...updates].map((w) => w.uri.toString())
+    if (uris.length === 0) return
+
+    const dereferenced: { blobCid: string }[] = []
+    for (const chunk of chunkArray(uris, 500)) {
+      const rows = await this.db.db
+        .deleteFrom('space_record_blob')
+        .where('recordUri', 'in', chunk)
+        .returning('blobCid')
+        .execute()
+      dereferenced.push(...rows)
     }
-  } catch (err) {
-    hash.end()
-    throw err
+
+    const keepCids = writes
+      .filter((w) => isUpdate(w) || isCreate(w))
+      .flatMap((w) => w.blobs.map((b) => b.ref.toString()))
+
+    await this.deleteBlobsIfUnreferenced(
+      dereferenced.map((row) => row.blobCid),
+      keepCids,
+    )
   }
-  hash.end()
-  return hash.read()
+
+  // Must run before the space's records are dropped, since it scopes by them.
+  async deleteSpaceBlobs(
+    space: SpaceRefString,
+    keep: readonly NsidString[] = [],
+  ): Promise<void> {
+    const dereferenced = await this.db.db
+      .deleteFrom('space_record_blob')
+      .where('recordUri', 'in', (eb) =>
+        eb
+          .selectFrom('space_record')
+          .select('uri')
+          .where('space', '=', space)
+          .$if(keep.length > 0, (qb) => qb.where('collection', 'not in', keep)),
+      )
+      .returning('blobCid')
+      .execute()
+
+    await this.deleteBlobsIfUnreferenced(
+      dereferenced.map((row) => row.blobCid),
+      [],
+    )
+  }
 }
 
-async function mimeTypeFromStream(
-  blobStream: stream.Readable,
-): Promise<string | undefined> {
-  const fileType = await fileTypeFromStream(blobStream)
-  blobStream.destroy()
-  return fileType?.mime
+// "file-type" does not provide a duplex implementation so we create one here
+class FileTypePassThrough extends Tee {
+  readonly fileTypePromise: Promise<FileTypeResult | undefined>
+
+  #fileTypeResult?: PromiseSettledResult<FileTypeResult | undefined>
+  get fileTypeResult(): FileTypeResult | undefined {
+    const result = this.#fileTypeResult
+    if (result) return result.status === 'fulfilled' ? result.value : undefined
+    throw new Error('FileTypePassThrough result is not yet available')
+  }
+
+  constructor(options?: FileTypeOptions) {
+    const branch = new PassThrough()
+    super(branch)
+
+    const parser = new FileTypeParser(options)
+
+    // @NOTE file-type does not support NodeJS Readable and recommends wrapping
+    // into a web steam. We use strtok3 to convert the NodeJS Readable into a
+    // tokenizer, bypassing that limitation.
+    this.fileTypePromise = fromStream(branch)
+      .then((tokenizer) => parser.fromTokenizer(tokenizer))
+      // file-type won't destroy() the stream. We need to destroy to allow
+      // the Tee's main stream to flow freely.
+      .finally(() => branch.destroy())
+
+    // avoids unhandled rejections (might be awaited later)
+    this.fileTypePromise.then(
+      (value) => {
+        this.#fileTypeResult = { status: 'fulfilled', value }
+      },
+      (reason) => {
+        this.#fileTypeResult = { status: 'rejected', reason }
+      },
+    )
+  }
+
+  _final(cb: TransformCallback) {
+    // propagate the result promise to the final callback, so that the stream is
+    // not considered finished until the file type has been determined.
+    super._final((err) => {
+      this.fileTypePromise.then(
+        () => cb(err),
+        () => cb(err),
+      )
+    })
+  }
+
+  _destroy(err: Error | null, cb: (err?: Error | null) => void) {
+    // propagate the result promise to the destroy callback, so that the stream
+    // is not considered finished until the file type has been determined.
+    super._destroy(err, (err) => {
+      this.fileTypePromise.then(
+        () => cb(err),
+        () => cb(err),
+      )
+    })
+  }
 }
 
 /**

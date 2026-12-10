@@ -1,7 +1,7 @@
 import assert from 'node:assert'
 import { join } from 'node:path'
-import { SourceFile } from 'ts-morph'
-import { LexiconDocument, LexiconIndexer } from '@atproto/lex-document'
+import type { SourceFile } from 'ts-morph'
+import type { LexiconDocument, LexiconIndexer } from '@atproto/lex-document'
 import {
   isGlobalIdentifier,
   isJsKeyword,
@@ -52,6 +52,8 @@ export type ResolvedRef = {
    * Always a valid TypeScript identifier, either simple or qualified.
    */
   typeName: string
+
+  doc: LexiconDocument
 }
 
 /**
@@ -88,8 +90,8 @@ export class RefResolver {
     private options: RefResolverOptions,
   ) {}
 
-  public readonly resolve = memoize(
-    async (ref: string): Promise<ResolvedRef> => {
+  public readonly resolve: (ref: string) => Promise<ResolvedRef> = memoize(
+    async (ref) => {
       const [nsid, hash = 'main'] = ref.split('#')
 
       if (nsid === '' || nsid === this.doc.id) {
@@ -103,7 +105,7 @@ export class RefResolver {
   )
 
   #defCounters = new Map<string, number>()
-  private nextSafeDefinitionIdentifier(name: string) {
+  nextSafeDefinitionIdentifier(name: string): string {
     // use camelCase version of the hash as base name
     const nameSafe =
       startsWithLower(name) && isValidJsIdentifier(name)
@@ -145,8 +147,8 @@ export class RefResolver {
    * @note The returned `typeName` and `varName` are *both* guaranteed to be
    * valid TypeScript identifiers.
    */
-  public readonly resolveLocal = memoize(
-    async (hash: string): Promise<ResolvedRef> => {
+  public readonly resolveLocal: (hash: string) => Promise<ResolvedRef> =
+    memoize(async (hash): Promise<ResolvedRef> => {
       const hashes = Object.keys(this.doc.defs)
 
       if (!hashes.includes(hash)) {
@@ -199,9 +201,8 @@ export class RefResolver {
       assert(isSafeLocalIdentifier(typeName), 'Expected safe type identifier')
       assert(varName !== typeName, 'Variable and type name should be different')
 
-      return { varName, typeName }
-    },
-  )
+      return { varName, typeName, doc: this.doc }
+    })
 
   /**
    * @note Since this is a memoized function, and is used to generate the name
@@ -216,8 +217,11 @@ export class RefResolver {
         ? this.options.moduleSpecifier(nsid)
         : `${asRelativePath(
             this.file.getDirectoryPath(),
-            join('/', ...nsid.split('.')),
-          )}.defs${this.options.importExt ?? '.js'}`
+            // `.defs` belongs to the file name, not the directory: a ref to
+            // a parent namespace resolves to `<parent>.defs`, which lives
+            // next to the current file's directory rather than inside it.
+            `${join('/', ...nsid.split('.'))}.defs`,
+          )}${this.options.importExt ?? '.js'}`
 
       // Lets first make sure the referenced lexicon exists
       const srcDoc = await this.indexer.get(nsid)
@@ -239,7 +243,7 @@ export class RefResolver {
         // > "Cannot use namespace '<nsIdentifier>' as a type."
 
         // Instead the generated code should look like:
-        // import { "<unsafeTypeName>" as <safeIdentifier> } from './<moduleSpecifier>'
+        // import { "<unsafeTypeName>" as <safeIdentifier> } from './<moduleSpecifier>.js'
 
         // Because it requires more complex management of local variables names,
         // and we don't expect this to actually happen with properly designed
@@ -250,7 +254,7 @@ export class RefResolver {
         )
       }
 
-      // import * as <nsIdentifier> from './<moduleSpecifier>'
+      // import * as <nsIdentifier> from './<moduleSpecifier>.js'
       const nsIdentifier = this.getNsIdentifier(nsid, moduleSpecifier)
 
       return {
@@ -258,6 +262,7 @@ export class RefResolver {
           ? `${nsIdentifier}.${publicIds.varName}`
           : `${nsIdentifier}[${JSON.stringify(publicIds.varName)}]`,
         typeName: `${nsIdentifier}.${publicIds.typeName}`,
+        doc: srcDoc,
       }
     },
   )
@@ -401,7 +406,10 @@ function nsidToIdentifier(nsid: string) {
  * identifier. `varName` may not be a valid identifier (eg. if the hash contains
  * unsafe characters), and may need to be accessed using string indexing.
  */
-export function getPublicIdentifiers(hash: string): ResolvedRef {
+export function getPublicIdentifiers(hash: string): {
+  varName: string
+  typeName: string
+} {
   const varName = hash
 
   // @NOTE we try to circumvent the issue of unsafe type names described in

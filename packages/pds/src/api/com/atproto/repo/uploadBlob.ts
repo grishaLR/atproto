@@ -1,10 +1,10 @@
 import { DAY } from '@atproto/common'
 import {
-  Server,
+  type Server,
   UpstreamTimeoutError,
   parseReqEncoding,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
 
 export default function (server: Server, ctx: AppContext) {
@@ -17,6 +17,7 @@ export default function (server: Server, ctx: AppContext) {
       },
     }),
     rateLimit: {
+      calcKey: ({ auth }) => auth.credentials.did,
       durationMs: DAY,
       points: 1000,
     },
@@ -27,15 +28,23 @@ export default function (server: Server, ctx: AppContext) {
         requester,
         async (store) => {
           const metadata = await store.repo.blob
-            .uploadBlobAndGetMetadata(input.encoding, input.body)
+            .uploadBlobAndGetMetadata(
+              input.body,
+              input.encoding,
+              ctx.cfg.service.blobUploadLimit,
+            )
             .catch(throwAbortAsUpstreamError)
 
           return store.transact(async (actorTxn) => {
             const blobRef =
               await actorTxn.repo.blob.trackUntetheredBlob(metadata)
 
-            // make the blob permanent if an associated record is already indexed
-            if (await actorTxn.repo.blob.hasRecordsForBlob(blobRef.ref)) {
+            // make the blob permanent if an associated record is already indexed,
+            // as after a repo import, whether a public repo or a space repo
+            if (
+              (await actorTxn.repo.blob.hasRecordsForBlob(blobRef.ref)) ||
+              (await actorTxn.repo.blob.hasSpaceRecordsForBlob(blobRef.ref))
+            ) {
               await actorTxn.repo.blob.verifyBlobAndMakePermanent(blobRef)
             }
 
@@ -53,8 +62,15 @@ export default function (server: Server, ctx: AppContext) {
 }
 
 function throwAbortAsUpstreamError(err: unknown): never {
-  if (err?.['name'] === 'AbortError') {
-    throw new UpstreamTimeoutError('Operation timed out, please try again.')
+  // Blob store timeouts surface as AbortError (total upload timeout) or
+  // TimeoutError (stalled connection), possibly wrapped as an error cause
+  // (e.g. S3BlobStore's "Blob upload timed out" error). The depth limit
+  // guards against (pathological) cyclic cause chains.
+  for (let e = err, depth = 0; e instanceof Error && depth < 10; depth++) {
+    if (e.name === 'AbortError' || e.name === 'TimeoutError') {
+      throw new UpstreamTimeoutError('Operation timed out, please try again.')
+    }
+    e = e.cause
   }
   throw err
 }

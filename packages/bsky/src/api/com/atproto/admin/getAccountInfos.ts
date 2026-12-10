@@ -1,12 +1,12 @@
 import { mapDefined } from '@atproto/common'
-import { DatetimeString, INVALID_HANDLE } from '@atproto/syntax'
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import { type DatetimeString, INVALID_HANDLE } from '@atproto/syntax'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(com.atproto.admin.getAccountInfos, {
-    auth: ctx.authVerifier.optionalStandardOrRole,
+    auth: ctx.authVerifier.standardReadOrRoleOptional,
     handler: async ({ params, auth }) => {
       const { dids } = params
       const { includeTakedowns } = ctx.authVerifier.parseCreds(auth)
@@ -18,7 +18,7 @@ export default function (server: Server, ctx: AppContext) {
 
       const infos = mapDefined(
         dids,
-        (did): com.atproto.admin.defs.$defs.AccountView | undefined => {
+        (did): com.atproto.admin.defs.AccountView | undefined => {
           const info = actors.get(did)
           if (!info) return
           if (info.takedownRef && !includeTakedowns) return

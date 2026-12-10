@@ -4,21 +4,21 @@ import { isDisposableEmail } from 'disposable-email-domains-js'
 import {
   InvalidRequestError,
   MethodNotImplementedError,
-  Server,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
-import { KwsExternalPayloadError } from '../../../../kws'
+import type { AppContext } from '../../../../context.js'
+import { KwsExternalPayloadError } from '../../../../kws.js'
 import { app } from '../../../../lexicons/index.js'
-import { httpLogger as log } from '../../../../logger'
-import { ActorInfo } from '../../../../proto/bsky_pb'
-import { KwsExternalPayload } from '../../../kws/types'
-import { createStashEvent, getClientUa } from '../../../kws/util'
+import { httpLogger as log } from '../../../../logger.js'
+import type { ActorInfo } from '../../../../proto/bsky_pb.js'
+import type { KwsExternalPayload } from '../../../kws/types.js'
+import { createStashEvent, getClientUa } from '../../../kws/util.js'
 
 type InputSchema = app.bsky.unspecced.initAgeAssurance.$InputBody
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.unspecced.initAgeAssurance, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardWriteService(),
     handler: async ({ auth, input, req }) => {
       if (!ctx.kwsClient) {
         throw new MethodNotImplementedError(

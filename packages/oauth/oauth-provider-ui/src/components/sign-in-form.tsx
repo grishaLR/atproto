@@ -1,271 +1,241 @@
 import { Trans, useLingui } from '@lingui/react/macro'
-import { AtIcon } from '@phosphor-icons/react'
-import { ReactNode, useCallback, useRef, useState } from 'react'
-import { Button } from '#/components/forms/button.tsx'
+import { useCallback, useRef, useState } from 'react'
+import type { SignInInput } from '@atproto/oauth-provider-api'
+import { CheckboxField } from '#/components/forms/fields/checkbox-field.tsx'
+import { IdentifierField } from '#/components/forms/fields/identifier-field.tsx'
+import { PasswordField } from '#/components/forms/fields/password-field.tsx'
+import { TokenField } from '#/components/forms/fields/token-field.tsx'
 import {
-  FormCardAsync,
-  FormCardAsyncProps,
-} from '#/components/forms/form-card-async.tsx'
-import { FormField } from '#/components/forms/form-field'
-import { InputCheckbox } from '#/components/forms/input-checkbox.tsx'
-import { InputPassword } from '#/components/forms/input-password.tsx'
-import { InputText } from '#/components/forms/input-text.tsx'
-import { InputToken } from '#/components/forms/input-token.tsx'
-import { Admonition } from '#/components/utils/admonition.tsx'
-import { AsyncActionController } from '#/hooks/use-async-action.ts'
+  RateLimitedForm,
+  type RateLimitedFormProps,
+} from '#/components/forms/rate-limited-form.tsx'
+import { Button } from '#/components/ui/button.tsx'
 import {
   InvalidCredentialsError,
   SecondAuthenticationFactorRequiredError,
+  type WithOptionalLocale,
 } from '#/lib/api.ts'
-import { isValidDomain } from '#/lib/handle'
-import { mergeRefs } from '#/lib/ref.ts'
-import { Override } from '#/lib/util.ts'
+import { asNormalizedIdentifier } from '#/lib/form-patterns.ts'
+import { isValidDomain } from '#/lib/handle.ts'
+import type { Override } from '#/lib/util'
 
-export type SignInFormOutput = {
-  username: string
-  password: string
-  remember?: boolean
-}
+export type SignInData = WithOptionalLocale<SignInInput>
 
 export type SignInFormProps = Override<
-  Omit<FormCardAsyncProps, 'append' | 'onCancel'>,
+  RateLimitedFormProps<SignInData>,
   {
-    usernameDefault?: string
-    usernameReadonly?: boolean
+    identifierDefault?: string
+    identifierReadonly?: boolean
     rememberDefault?: boolean
     disableRemember?: boolean
     domains?: readonly string[]
 
-    onBack?: () => void
-    backLabel?: ReactNode
+    onValues?: never
     onForgotPassword?: (emailHint?: string) => void
-    onSubmit: (
-      credentials: SignInFormOutput,
-      signal: AbortSignal,
-    ) => void | PromiseLike<void>
   }
 >
 
 export function SignInForm({
-  usernameDefault = '',
-  usernameReadonly = false,
+  identifierDefault = '',
+  identifierReadonly = false,
   rememberDefault = false,
   disableRemember = false,
   domains: availableDomains = [],
 
-  onSubmit,
-  onBack,
-  backLabel,
   onForgotPassword,
+  handler,
 
-  // FormCardAsync
-  ref,
-  invalid,
-  children,
+  // FormShellProps
+  submittable = true,
+  submitLabel,
   ...props
 }: SignInFormProps) {
   const { t } = useLingui()
   const domains = availableDomains.filter(isValidDomain)
 
-  const [username, setUsername] = useState<string>(usernameDefault)
-  const [password, setPassword] = useState<string>('')
-  const [remember, setRemember] = useState<boolean>(rememberDefault)
-  const [otp, setOtp] = useState<string | null>(null)
-
-  const [secondFactor, setSecondFactor] =
+  const [secondFactorError, setSecondFactorError] =
     useState<null | SecondAuthenticationFactorRequiredError>(null)
 
-  const [loading, setLoading] = useState(false)
+  const [emailOtp, setEmailOtp] = useState('')
 
-  const formRef = useRef<AsyncActionController>(null)
-
+  const prevValuesRef = useRef<{
+    identifier?: string
+    password?: string
+  }>({})
   const clearSecondFactor = useCallback(() => {
-    setOtp(null)
-    setSecondFactor(null)
-  }, [setOtp, setSecondFactor])
-
-  const resetState = useCallback(() => {
-    clearSecondFactor()
-    formRef.current?.reset()
-  }, [clearSecondFactor, formRef])
-
-  const doSubmit = useCallback(
-    async (signal: AbortSignal) => {
-      try {
-        await onSubmit(
-          {
-            username,
-            password,
-            remember: !disableRemember && remember,
-            ...(secondFactor ? { [secondFactor.type]: otp } : {}),
-          },
-          signal,
-        )
-      } catch (err) {
-        if (signal.aborted) {
-          // If the action was aborted, ignore the error
-          return
-        }
-
-        if (err instanceof SecondAuthenticationFactorRequiredError) {
-          setSecondFactor(err)
-
-          // Do not re-throw 2FA required error to prevent the form from from
-          // displaying it. Instead, we handle the error by showing the second
-          // factor form.
-          return
-        }
-
-        if (err instanceof InvalidCredentialsError) {
-          // If the username/password are not valid, clear the second factor
-          // as valid credentials are a pre-requisite for 2FA.
-          clearSecondFactor()
-        }
-
-        // Any thrown err will be displayed through the form's errorRender
-        throw err
-      }
-    },
-    [username, password, remember, secondFactor, otp, onSubmit],
-  )
+    setEmailOtp('')
+    setSecondFactorError(null)
+  }, [])
 
   return (
-    <FormCardAsync
+    <RateLimitedForm<{
+      hcaptchaToken?: string
+      identifier: string
+      password: string
+      remember?: 'on'
+      emailOtp?: string
+    }>
       {...props}
-      ref={mergeRefs([ref, formRef])}
-      onLoading={setLoading}
-      onCancel={onBack}
-      cancelLabel={backLabel ?? t`Back`}
-      append={children}
-      invalid={
-        invalid || !username || !password || (secondFactor != null && !otp)
-      }
       submitLabel={
-        secondFactor ? (
+        submitLabel ??
+        (secondFactorError ? (
           <Trans context="verb">Confirm</Trans>
         ) : (
           <Trans context="verb">Sign in</Trans>
-        )
+        ))
       }
-      onSubmit={doSubmit}
-    >
-      <FormField disabled={loading} label={<Trans>Identifier</Trans>}>
-        <InputText
-          icon={<AtIcon aria-hidden weight="bold" className="w-5" />}
-          name="username"
-          type="text"
-          title={t`Username or email address`}
-          autoCapitalize="none"
-          autoCorrect="off"
-          autoComplete="username"
-          spellCheck="false"
-          dir="auto"
-          enterKeyHint="next"
-          required
-          readOnly={usernameReadonly}
-          disabled={usernameReadonly}
-          autoFocus={!usernameReadonly}
-          // email, handle (full domain), or DID
-          pattern="([^@]+@[^@]+|[^.@]+(\.[^.@]+)+)|did:[a-z0-9]+:.+"
-          value={username}
-          onChange={(event) => {
-            resetState()
-            setUsername(event.target.value)
-          }}
-          onBlur={(event) => {
-            if (usernameReadonly) return
-            let value = event.target.value.trim().toLowerCase()
-            if (value.startsWith('@')) {
-              value = value.slice(1)
-            }
-            if (
-              value.length > 0 &&
-              !value.startsWith('did:') &&
-              !value.includes('@') &&
-              !value.includes('.') &&
-              domains.length > 0
-            ) {
-              setUsername(`${value}${domains[0]}`)
-            }
-          }}
-        />
-      </FormField>
+      // The second factor is only required once the server has asked for it,
+      // which is component state rather than something the schema can express.
+      submittable={submittable && (!secondFactorError || Boolean(emailOtp))}
+      onValues={(next) => {
+        const prev = prevValuesRef.current
+        prevValuesRef.current = next
+        if (
+          next.password !== prev.password ||
+          next.identifier !== prev.identifier
+        ) {
+          clearSecondFactor()
+        }
+      }}
+      handler={async (values, signal) => {
+        // @NOTE The credentials sent here are the ones a 2FA challenge applies
+        // to. `onValues` alone can miss them: IdentifierField normalizes its
+        // value on blur and Enter without an input event, and password
+        // managers may fill fields without one, so the first keystroke in the
+        // 2FA field would otherwise look like a credential change.
+        prevValuesRef.current = {
+          identifier: values.identifier,
+          password: values.password,
+        }
 
-      <FormField disabled={loading} label={<Trans>Password</Trans>}>
-        <InputPassword
-          name="password"
-          onChange={(event) => {
-            resetState()
-            setPassword(event.target.value)
-          }}
-          append={
-            onForgotPassword && (
-              <Button
-                className="text-sm"
-                type="button"
-                color="darkGrey"
-                onClick={() => {
-                  onForgotPassword(
-                    username?.includes('@') ? username : undefined,
-                  )
-                }}
-                aria-label={t`Reset your password`}
-              >
-                <Trans>Forgot?</Trans>
-              </Button>
-            )
+        const identifier = asNormalizedIdentifier(values.identifier, domains)
+        // @NOTE IdentifierField should ensure prevent submission of the form
+        // if the identifier is invalid. The following should never happen.
+        if (!identifier) throw new Error('Invalid identifier')
+
+        const data: SignInData = { identifier, password: values.password }
+
+        if (!disableRemember) {
+          data.remember = values.remember != null
+        } else {
+          // allow the server to determine the default remember behavior (based
+          // on the list of accounts signed into the device)
+        }
+
+        if (secondFactorError && values.emailOtp) {
+          data[secondFactorError.type] = values.emailOtp
+        }
+
+        if (values.hcaptchaToken) {
+          data.hcaptchaToken = values.hcaptchaToken
+        }
+
+        // Wrap the handler to catch 2FA required errors and display the second
+        // factor form instead of the error.
+        try {
+          return await handler(data, signal)
+        } catch (err) {
+          if (err instanceof SecondAuthenticationFactorRequiredError) {
+            setSecondFactorError(err)
+
+            // Prevent rethrowing (avoiding to display an error message) unless
+            // the error regards the same 2FA type and hint as the current one,
+            // in which case it means the provided OTP was incorrect and should
+            // be displayed as an error message on the form.
+            const shouldThrow =
+              secondFactorError != null &&
+              secondFactorError.hint === err.hint &&
+              secondFactorError.type === err.type
+
+            if (!shouldThrow) return
+          } else if (err instanceof InvalidCredentialsError) {
+            // If the username/password are not valid, clear the second factor
+            // as valid credentials are a pre-requisite for 2FA.
+            clearSecondFactor()
           }
-          enterKeyHint={secondFactor ? 'next' : 'done'}
-          disabled={loading}
-          autoFocus={usernameReadonly}
-          required
-        />
-      </FormField>
 
-      <Admonition role="note" title={<Trans>Warning</Trans>}>
-        <Trans>
-          Verify the website address before entering your password. Only sign in
-          on sites you recognize and trust.
-        </Trans>
-      </Admonition>
+          // Any thrown err will be displayed by the form
+          throw err
+        }
+      }}
+    >
+      <IdentifierField
+        name="identifier"
+        domains={domains}
+        defaultValue={identifierDefault}
+        enterKeyHint="next"
+        required
+        // @NOTE readOnly, not disabled: a disabled control is omitted from the
+        // form values entirely, which would submit without a username.
+        readOnly={identifierReadonly}
+        autoFocus={!identifierReadonly}
+      />
+
+      <PasswordField
+        name="password"
+        label={<Trans>Password</Trans>}
+        placeholder={t`Enter your password`}
+        enterKeyHint={secondFactorError ? 'next' : 'done'}
+        autoFocus={identifierReadonly}
+        required
+        labelAction={
+          onForgotPassword && (
+            <Button
+              type="button"
+              variant="link"
+              className="text-foreground h-auto p-0 text-sm font-normal"
+              onClick={(event) => {
+                const { form } = event.currentTarget
+                const formData = form ? new FormData(form) : null
+                const identifier = formData?.get('identifier')
+                const hint = asNormalizedIdentifier(identifier, domains)
+                onForgotPassword(hint)
+              }}
+              aria-label={t`Reset your password`}
+            >
+              <Trans>Forgot?</Trans>
+            </Button>
+          )
+        }
+      />
+
+      {/* @NOTE A quiet line rather than a boxed alert: the phishing reminder
+        should be read once, not compete with the fields. */}
+      <p role="note" className="text-muted-foreground text-sm leading-snug">
+        <Trans>Only enter your password on sites you trust.</Trans>
+      </p>
 
       {!disableRemember && (
-        <InputCheckbox
+        <CheckboxField
           name="remember"
-          title={t`Remember this account on this device`}
-          enterKeyHint={secondFactor ? 'next' : 'done'}
-          checked={remember}
-          onChange={(event) => setRemember(event.target.checked)}
-        >
-          <Trans>Remember this account on this device</Trans>
-        </InputCheckbox>
+          defaultChecked={rememberDefault}
+          label={<Trans>Remember this account on this device</Trans>}
+        />
       )}
 
-      {secondFactor && (
-        <FormField
-          key="2fa"
-          disabled={loading}
-          label={<Trans>2FA Confirmation</Trans>}
-        >
-          <div>
-            <InputToken
-              title={t`Confirmation code`}
-              enterKeyHint="done"
-              required
-              autoFocus={true}
-              value={otp ?? ''}
-              onToken={setOtp}
-            />
+      {secondFactorError && (
+        <div key="2fa">
+          <TokenField
+            name="emailOtp"
+            value={emailOtp}
+            onChange={(event) => setEmailOtp(event.currentTarget.value)}
+            label={<Trans>2FA Confirmation</Trans>}
+            title={t`Confirmation code`}
+            enterKeyHint="done"
+            required
+            autoFocus
+            // @TODO If we ever support "totp", adapt the check here:
+            data-1p-ignore={secondFactorError.type === 'emailOtp'}
+          />
 
-            <p className="text-text-light text-sm">
-              <Trans>
-                Check your {secondFactor.hint} email for a login code and enter
-                it here.
-              </Trans>
-            </p>
-          </div>
-        </FormField>
+          <p className="text-muted-foreground mt-3 text-sm leading-snug">
+            <Trans>
+              Check your {secondFactorError.hint} email for a login code and
+              enter it here.
+            </Trans>
+          </p>
+        </div>
       )}
-    </FormCardAsync>
+    </RateLimitedForm>
   )
 }

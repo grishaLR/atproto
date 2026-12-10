@@ -1,10 +1,10 @@
-/// <reference types="jest" />
-import { featureGatesLogger } from '../logger'
-import { MetricsClient } from './metrics'
+import { describe, expect, test, vi } from 'vitest'
+import { featureGatesLogger } from '../logger.js'
+import { type Config, MetricsClient } from './metrics.js'
 
-jest.mock('../logger', () => ({
+vi.mock('../logger', () => ({
   featureGatesLogger: {
-    error: jest.fn(),
+    error: vi.fn(),
   },
 }))
 
@@ -16,39 +16,53 @@ type TestEvents = {
 // Helper to flush promises and timers
 const flushPromises = () => new Promise((r) => setImmediate(r))
 
-describe('MetricsClient', () => {
-  let fetchMock: jest.Mock
-  let fetchRequests: { body: any }[]
-  let client: MetricsClient<TestEvents>
-
-  beforeEach(() => {
-    jest.useFakeTimers({ doNotFake: ['setImmediate', 'performance'] })
-    fetchRequests = []
-    fetchMock = jest.fn().mockImplementation(async (_url, options) => {
+const it = test
+  .extend('fakeTimers', { auto: true }, ({}, { onCleanup }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] })
+    onCleanup(() => {
+      vi.useRealTimers()
+      vi.clearAllMocks()
+    })
+  })
+  .extend('fetchRequests', (): { body: any }[] => [])
+  .extend('fetchMock', { auto: true }, ({ fetchRequests }, { onCleanup }) => {
+    const fetchMock = vi.fn().mockImplementation(async (_url, options) => {
       const body = JSON.parse(options.body)
       fetchRequests.push({ body })
       return { ok: true, status: 200, text: async () => '' }
     })
-    global.fetch = fetchMock
+    const { fetch } = globalThis
+    globalThis.fetch = fetchMock
+    onCleanup(() => {
+      globalThis.fetch = fetch
+    })
+    return fetchMock
+  })
+  // Stops the clients the test creates, while the timers and fetch are fakes
+  .extend('createClient', ({}, { onCleanup }) => {
+    const clients: MetricsClient<TestEvents>[] = []
+    onCleanup(async () => {
+      for (const client of clients) await client.stop()
+    })
+    return (config: Config) => {
+      const client = new MetricsClient<TestEvents>(config)
+      clients.push(client)
+      return client
+    }
   })
 
-  afterEach(() => {
-    client?.stop()
-    jest.useRealTimers()
-    jest.clearAllMocks()
-  })
-
-  it('flushes events on interval', async () => {
-    client = new MetricsClient<TestEvents>({
+describe('MetricsClient', () => {
+  it('flushes events on interval', async ({ createClient, fetchRequests }) => {
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
-    client.track('click', { button: 'submit' })
-    client.track('view', { screen: 'home' })
+    await client.track('click', { button: 'submit' })
+    await client.track('view', { screen: 'home' })
 
     expect(fetchRequests).toHaveLength(0)
 
     // Advance past the 10 second interval
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchRequests).toHaveLength(1)
@@ -57,28 +71,31 @@ describe('MetricsClient', () => {
     expect(fetchRequests[0].body.events[1].event).toBe('view')
   })
 
-  it('flushes when maxBatchSize is exceeded', async () => {
-    client = new MetricsClient<TestEvents>({
+  it('flushes when maxBatchSize is exceeded', async ({
+    createClient,
+    fetchRequests,
+  }) => {
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
     client.maxBatchSize = 5
 
     // Add events up to maxBatchSize (should not flush yet)
     for (let i = 0; i < 5; i++) {
-      client.track('click', { button: `btn-${i}` })
+      await client.track('click', { button: `btn-${i}` })
     }
 
     expect(fetchRequests).toHaveLength(0)
 
     // One more event should trigger flush (> maxBatchSize)
-    client.track('click', { button: 'btn-trigger' })
+    await client.track('click', { button: 'btn-trigger' })
     await flushPromises()
 
     expect(fetchRequests).toHaveLength(1)
     expect(fetchRequests[0].body.events).toHaveLength(6)
   })
 
-  it('logs error on failed request', async () => {
+  it('logs error on failed request', async ({ createClient, fetchMock }) => {
     fetchMock.mockImplementation(async () => {
       return {
         ok: false,
@@ -87,13 +104,13 @@ describe('MetricsClient', () => {
       }
     })
 
-    client = new MetricsClient<TestEvents>({
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
-    client.track('click', { button: 'submit' })
+    await client.track('click', { button: 'submit' })
 
     // Trigger flush via interval
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -105,7 +122,10 @@ describe('MetricsClient', () => {
     )
   })
 
-  it('handles fetch text() error gracefully', async () => {
+  it('handles fetch text() error gracefully', async ({
+    createClient,
+    fetchMock,
+  }) => {
     fetchMock.mockImplementation(async () => {
       return {
         ok: false,
@@ -116,13 +136,13 @@ describe('MetricsClient', () => {
       }
     })
 
-    client = new MetricsClient<TestEvents>({
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
-    client.track('click', { button: 'submit' })
+    await client.track('click', { button: 'submit' })
 
     // Trigger flush - should not throw
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -136,16 +156,19 @@ describe('MetricsClient', () => {
     )
   })
 
-  it('flushes when stop() is called', async () => {
-    client = new MetricsClient<TestEvents>({
+  it('flushes when stop() is called', async ({
+    createClient,
+    fetchRequests,
+  }) => {
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
-    client.track('click', { button: 'submit' })
+    await client.track('click', { button: 'submit' })
 
     expect(fetchRequests).toHaveLength(0)
 
     // Stop should flush remaining events
-    client.stop()
+    await client.stop()
     await flushPromises()
 
     expect(fetchRequests).toHaveLength(1)
@@ -153,42 +176,48 @@ describe('MetricsClient', () => {
     expect(fetchRequests[0].body.events[0].event).toBe('click')
   })
 
-  it('does not send if trackingEndpoint is not configured', async () => {
-    client = new MetricsClient<TestEvents>({})
-    client.track('click', { button: 'submit' })
+  it('does not send if trackingEndpoint is not configured', async ({
+    createClient,
+    fetchMock,
+  }) => {
+    const client = createClient({})
+    await client.track('click', { button: 'submit' })
 
     // Trigger flush via interval
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('start() is idempotent', async () => {
-    client = new MetricsClient<TestEvents>({
+  it('start() is idempotent', async ({ createClient, fetchRequests }) => {
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
 
     // track() calls start() internally
-    client.track('click', { button: 'submit' })
+    await client.track('click', { button: 'submit' })
     client.start()
     client.start()
 
     // Advance past interval - should only flush once
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchRequests).toHaveLength(1)
   })
 
-  it('does not flush if queue is empty', async () => {
-    client = new MetricsClient<TestEvents>({
+  it('does not flush if queue is empty', async ({
+    createClient,
+    fetchMock,
+  }) => {
+    const client = createClient({
       trackingEndpoint: 'https://test.metrics.api',
     })
     client.start()
 
     // Advance past interval with empty queue
-    jest.advanceTimersByTime(10_000)
+    vi.advanceTimersByTime(10_000)
     await flushPromises()
 
     expect(fetchMock).not.toHaveBeenCalled()

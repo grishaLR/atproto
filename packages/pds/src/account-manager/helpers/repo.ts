@@ -1,5 +1,6 @@
-import { Cid, currentDatetimeString } from '@atproto/lex'
-import { AccountDb } from '../db'
+import type { Cid } from '@atproto/lex-data'
+import { currentDatetimeString } from '@atproto/lex-schema'
+import type { AccountDb } from '../db/index.js'
 
 export const updateRoot = async (
   db: AccountDb,

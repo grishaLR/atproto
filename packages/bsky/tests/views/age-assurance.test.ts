@@ -1,101 +1,89 @@
 import crypto from 'node:crypto'
 import { once } from 'node:events'
-import { Server, createServer } from 'node:http'
-import { AddressInfo } from 'node:net'
-import express, { Application } from 'express'
-import { AtpAgent, ids } from '@atproto/api'
-import { SeedClient, TestNetwork, basicSeed } from '@atproto/dev-env'
-import {
+import { type Server, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import express, { type Application, type RequestHandler } from 'express'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { describe, expect, vi } from 'vitest'
+import { ids } from '@atproto/api'
+import type { SeedClient, TestNetwork } from '@atproto/dev-env'
+import type {
   KwsExternalPayload,
   KwsVerificationQuery,
   KwsWebhookBody,
-} from '../../src/api/kws/types'
-import {
-  parseExternalPayload,
-  serializeExternalPayload,
-} from '../../src/api/kws/util'
+} from '../../src/api/kws/types.js'
+import { serializeExternalPayload } from '../../src/api/kws/util.js'
+import { usersTest } from '../_fixtures.js'
 
 type Database = TestNetwork['bsky']['db']
 
-describe('age assurance views', () => {
-  const verificationSecret = 'verificationSecret'
-  const webhookSecret = 'webhookSecret'
-  const attemptId = crypto.randomUUID()
-  const redirectUrl = 'https://bsky.app/intent/age-assurance'
+const verificationSecret = 'verificationSecret'
+const webhookSecret = 'webhookSecret'
+const attemptId = crypto.randomUUID()
+const redirectUrl = 'https://bsky.app/intent/age-assurance'
 
-  let network: TestNetwork
-  let db: Database
-  let agent: AtpAgent
-  let sc: SeedClient
+const authMock = vi.fn<RequestHandler>((req, res) =>
+  res.json({
+    access_token:
+      'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.INVALID',
+    expires_in: 3600,
+  }),
+)
+const sendEmailMock = vi.fn<RequestHandler>((req, res) => {
+  res.json({})
+})
 
-  let actorDid: string
-
-  let kwsServer: MockKwsServer
-  const authMock = jest.fn()
-  const sendEmailMock = jest.fn()
-
-  beforeAll(async () => {
-    kwsServer = new MockKwsServer({
-      verificationSecret,
-      webhookSecret,
-      authMock,
-      sendEmailMock,
-    })
+const it = usersTest
+  .extend('kwsServer', { scope: 'file' }, async ({}, { onCleanup }) => {
+    await using stack = new AsyncDisposableStack()
+    const kwsServer = stack.use(
+      new MockKwsServer({
+        verificationSecret,
+        webhookSecret,
+        authMock,
+        sendEmailMock,
+      }),
+    )
     await kwsServer.listen()
-
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_age_assurance',
-      bsky: {
-        kws: {
-          apiKey: 'apiKey',
-          apiOrigin: kwsServer.url,
-          authOrigin: kwsServer.url,
-          clientId: 'clientId',
-          redirectUrl,
-          userAgent: 'userAgent',
-          verificationSecret,
-          webhookSecret,
-          ageVerifiedWebhookSecret: 'ageVerifiedWebhookSecret',
-          ageVerifiedRedirectSecret: 'ageVerifiedRedirectSecret',
-        },
+    const cleanup = stack.move()
+    onCleanup(() => cleanup.disposeAsync())
+    return kwsServer
+  })
+  .extend('networkOptions', { scope: 'file' }, ({ kwsServer }) => ({
+    bsky: {
+      kws: {
+        apiKey: 'apiKey',
+        apiOrigin: kwsServer.url,
+        authOrigin: kwsServer.url,
+        clientId: 'clientId',
+        redirectUrl,
+        userAgent: 'userAgent',
+        verificationSecret,
+        webhookSecret,
+        ageVerifiedWebhookSecret: 'ageVerifiedWebhookSecret',
+        ageVerifiedRedirectSecret: 'ageVerifiedRedirectSecret',
       },
-    })
-    db = network.bsky.db
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
+    },
+  }))
+  // Each test starts once the network processed what came before it, with
+  // cleared mocks, and leaves no age assurance state behind.
+  .extend('ageAssurance', async ({ network, sc }, { onCleanup }) => {
     await network.processAll()
-
-    actorDid = sc.dids.alice
+    // @TODO Use the clearMocks setting in the configuration instead of:
+    authMock.mockClear()
+    sendEmailMock.mockClear()
+    onCleanup(async () => {
+      // Drain pending bsync ops before clearing, so a stale op can't land after
+      // the reset.
+      await network.processAll()
+      await clearPrivateData(network.bsky.db)
+      await clearActorAgeAssurance(network.bsky.db)
+    })
+    return ageAssuranceClient(network, sc)
   })
 
-  beforeEach(async () => {
-    // Default mocks for KWS endpoints.
-    authMock.mockImplementation(
-      (_req: express.Request, res: express.Response) =>
-        res.json({
-          access_token:
-            'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.INVALID',
-          expires_in: 3600,
-        }),
-    )
-    sendEmailMock.mockImplementation(
-      (_req: express.Request, res: express.Response) => {
-        res.json({})
-      },
-    )
-  })
-
-  afterEach(async () => {
-    jest.resetAllMocks()
-    await clearPrivateData(db)
-    await clearActorAgeAssurance(db)
-  })
-
-  afterAll(async () => {
-    await network.close()
-    await kwsServer.stop()
-  })
+const ageAssuranceClient = (network: TestNetwork, sc: SeedClient) => {
+  const agent = network.bsky.getAgent()
 
   const getAgeAssurance = async (did: string) => {
     const { data } = await agent.app.bsky.unspecced.getAgeAssuranceState(
@@ -127,65 +115,37 @@ describe('age assurance views', () => {
     return data
   }
 
-  describe('parsing external payload', () => {
-    it('fails if actorDid is missing', () => {
-      const serialized = JSON.stringify({
-        attemptId,
-      } satisfies Partial<KwsExternalPayload>)
+  return { getAgeAssurance, initAgeAssurance }
+}
 
-      expect(() => parseExternalPayload(serialized)).toThrow(
-        `Invalid external payload`,
-      )
-    })
-
-    it('fails if attemptId is missing', () => {
-      const serialized = JSON.stringify({
-        actorDid,
-      } satisfies Partial<KwsExternalPayload>)
-
-      expect(() => parseExternalPayload(serialized)).toThrow(
-        `Invalid external payload`,
-      )
-    })
-
-    it('fails if extra field is present', () => {
-      const serialized = JSON.stringify({
-        actorDid,
-        attemptId,
-        extra: 'field',
-      } satisfies KwsExternalPayload & { extra: string })
-
-      expect(() => parseExternalPayload(serialized)).toThrow(
-        `Invalid external payload`,
-      )
-    })
-
-    it('does not fail if all fields are set', () => {
-      const externalPayload: KwsExternalPayload = {
-        actorDid,
-        attemptId,
-      }
-      const serialized = JSON.stringify(externalPayload)
-
-      const parsed = parseExternalPayload(serialized)
-      expect(parsed).toStrictEqual(externalPayload)
-    })
-  })
-
-  it('fetches AA state correctly if user never did the flow', async () => {
+describe('age assurance views', () => {
+  it('fetches AA state correctly if user never did the flow', async ({
+    sc,
+    ageAssurance: { getAgeAssurance },
+  }) => {
+    const actorDid = sc.dids.alice
     const aliceState = await getAgeAssurance(actorDid)
     expect(aliceState).toEqual({
       status: 'unknown',
     })
   })
 
-  it('validates email used for AA flow', async () => {
+  it('validates email used for AA flow', async ({
+    sc,
+    ageAssurance: { initAgeAssurance },
+  }) => {
+    const actorDid = sc.dids.alice
     await expect(initAgeAssurance(actorDid, 'invalid-email')).rejects.toThrow(
       'This email address is not supported,',
     )
   })
 
-  it('ensures user cannot re-init flow from terminal state', async () => {
+  it('ensures user cannot re-init flow from terminal state', async ({
+    network,
+    sc,
+    kwsServer,
+    ageAssurance: { getAgeAssurance, initAgeAssurance },
+  }) => {
     const actor = sc.dids.bob
     const state0 = await getAgeAssurance(actor)
     expect(state0).toStrictEqual({
@@ -218,19 +178,26 @@ describe('age assurance views', () => {
       externalPayload,
       status,
     })
+    await network.processAll()
     const finalizedState = await getAgeAssurance(actor)
     expect(finalizedState).toStrictEqual({
       status: 'assured',
       lastInitiatedAt: expect.any(String),
     })
 
-    await expect(initAgeAssurance(actor)).rejects.toThrowError(
+    await expect(initAgeAssurance(actor)).rejects.toThrow(
       `Cannot initiate age assurance flow from current state: assured`,
     )
   })
 
   describe('verification response flow', () => {
-    it('performs the AA flow', async () => {
+    it('performs the AA flow', async ({
+      network,
+      sc,
+      kwsServer,
+      ageAssurance: { getAgeAssurance, initAgeAssurance },
+    }) => {
+      const actorDid = sc.dids.alice
       const state0 = await getAgeAssurance(actorDid)
       expect(state0).toStrictEqual({
         status: 'unknown',
@@ -257,6 +224,7 @@ describe('age assurance views', () => {
         `${redirectUrl}?actorDid=${encodeURIComponent(actorDid)}&result=success`,
       )
 
+      await network.processAll()
       const state2 = await getAgeAssurance(actorDid)
       expect(state2).toStrictEqual({
         status: 'assured',
@@ -264,7 +232,13 @@ describe('age assurance views', () => {
       })
     })
 
-    it('does not assure if the verification response has status not verified', async () => {
+    it('does not assure if the verification response has status not verified', async ({
+      network,
+      sc,
+      kwsServer,
+      ageAssurance: { getAgeAssurance, initAgeAssurance },
+    }) => {
+      const actorDid = sc.dids.alice
       await initAgeAssurance(actorDid)
 
       const externalPayload: KwsExternalPayload = {
@@ -281,6 +255,7 @@ describe('age assurance views', () => {
         `${redirectUrl}?result=unknown`,
       )
 
+      await network.processAll()
       const state = await getAgeAssurance(actorDid)
       expect(state).toStrictEqual({
         status: 'pending',
@@ -290,7 +265,13 @@ describe('age assurance views', () => {
   })
 
   describe('webhook flow', () => {
-    it('performs the AA flow', async () => {
+    it('performs the AA flow', async ({
+      network,
+      sc,
+      kwsServer,
+      ageAssurance: { getAgeAssurance, initAgeAssurance },
+    }) => {
+      const actorDid = sc.dids.alice
       const state0 = await getAgeAssurance(actorDid)
       expect(state0).toStrictEqual({
         status: 'unknown',
@@ -316,6 +297,7 @@ describe('age assurance views', () => {
       })
       expect(webhookRes.status).toBe(200)
 
+      await network.processAll()
       const state2 = await getAgeAssurance(actorDid)
       expect(state2).toStrictEqual({
         status: 'assured',
@@ -323,7 +305,13 @@ describe('age assurance views', () => {
       })
     })
 
-    it('does not assure if the webhook has status not verified', async () => {
+    it('does not assure if the webhook has status not verified', async ({
+      network,
+      sc,
+      kwsServer,
+      ageAssurance: { getAgeAssurance, initAgeAssurance },
+    }) => {
+      const actorDid = sc.dids.alice
       await initAgeAssurance(actorDid)
 
       const webhookRes = await kwsServer.callWebhook(network.bsky.url, {
@@ -339,6 +327,7 @@ describe('age assurance views', () => {
       })
       expect(webhookRes.status).toBe(500)
 
+      await network.processAll()
       const state = await getAgeAssurance(actorDid)
       expect(state).toStrictEqual({
         status: 'pending',
@@ -362,11 +351,12 @@ const clearActorAgeAssurance = async (db: Database) => {
     .execute()
 }
 
-class MockKwsServer {
+class MockKwsServer implements AsyncDisposable {
   private verificationSecret: string
   private webhookSecret: string
   private app: Application
   private server: Server
+  private terminator: HttpTerminator
 
   constructor({
     verificationSecret,
@@ -376,21 +366,20 @@ class MockKwsServer {
   }: {
     verificationSecret: string
     webhookSecret: string
-    authMock: jest.Mock
-    sendEmailMock: jest.Mock
+    authMock: RequestHandler
+    sendEmailMock: RequestHandler
   }) {
     this.verificationSecret = verificationSecret
     this.webhookSecret = webhookSecret
 
     this.app = express()
-      .post('/auth/realms/kws/protocol/openid-connect/token', (req, res) =>
-        authMock(req, res),
-      )
-      .post('/v1/verifications/send-email', (req, res) =>
-        sendEmailMock(req, res),
-      )
+      .post('/auth/realms/kws/protocol/openid-connect/token', authMock)
+      .post('/v1/verifications/send-email', sendEmailMock)
 
     this.server = createServer(this.app)
+    this.terminator = createHttpTerminator({
+      server: this.server,
+    })
   }
 
   async listen(port?: number) {
@@ -399,8 +388,11 @@ class MockKwsServer {
   }
 
   async stop() {
-    this.server.close()
-    await once(this.server, 'close')
+    await this.terminator.terminate()
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.stop()
   }
 
   callVerificationResponse(

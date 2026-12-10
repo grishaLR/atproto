@@ -5,6 +5,7 @@ import {
   type JWTVerifyOptions,
   type KeyLike,
   SignJWT,
+  calculateJwkThumbprint,
   errors,
   exportJWK,
   generateKeyPair,
@@ -13,22 +14,22 @@ import {
   jwtVerify,
 } from 'jose'
 import {
-  Jwk,
+  type Jwk,
   JwkError,
   JwtCreateError,
-  JwtHeader,
-  JwtPayload,
+  type JwtHeader,
+  type JwtPayload,
   JwtVerifyError,
   Key,
-  SignedJwt,
-  VerifyOptions,
-  VerifyResult,
+  type SignedJwt,
+  type VerifyOptions,
+  type VerifyResult,
   isPrivateJwk,
   jwkSchema,
   jwtHeaderSchema,
   jwtPayloadSchema,
 } from '@atproto/jwk'
-import { RequiredKey, either } from './util.js'
+import { type RequiredKey, either } from './util.js'
 
 const { JOSEError } = errors
 
@@ -59,6 +60,12 @@ export class JoseKey<J extends Jwk = Jwk> extends Key<J> {
     } catch (cause) {
       throw new JwkError('Failed to import JWK', undefined, { cause })
     }
+  }
+
+  async deriveJwkThumbprint(
+    digestAlgorithm: 'sha256' | 'sha384' | 'sha512' = 'sha256',
+  ): Promise<string> {
+    return calculateJwkThumbprint(this.jwk as JWK, digestAlgorithm)
   }
 
   async createJwt(header: JwtHeader, payload: JwtPayload): Promise<SignedJwt> {

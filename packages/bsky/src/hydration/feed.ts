@@ -1,13 +1,15 @@
-import { dedupeStrs } from '@atproto/common'
-import { AtUriString, DidString } from '@atproto/syntax'
-import { DataPlaneClient } from '../data-plane/client'
+import { chunkArray, dedupeStrs } from '@atproto/common'
+import type { AtUriString, DidString } from '@atproto/syntax'
+import type { DataPlaneClient } from '../data-plane/client/index.js'
 import { app } from '../lexicons/index.js'
+import { hydrationLogger } from '../logger.js'
+import { FeatureStore } from '../proto/bsky_pb.js'
 import {
   postUriToPostgateUri,
   postUriToThreadgateUri,
   uriToDid as didFromUri,
-} from '../util/uris'
-import {
+} from '../util/uris.js'
+import type {
   FeedGenRecord,
   GateRecord,
   LikeRecord,
@@ -17,18 +19,22 @@ import {
 } from '../views/types.js'
 import {
   HydrationMap,
-  ItemRef,
-  RecordInfo,
+  type ItemRef,
+  type RecordInfo,
+  parseDate,
   parseRecord,
   parseString,
   split,
-} from './util'
+} from './util.js'
 
 export type Post = RecordInfo<PostRecord> & {
   violatesThreadGate: boolean
   violatesEmbeddingRules: boolean
   hasThreadGate: boolean
   hasPostGate: boolean
+  editedAt?: Date
+  opThreadPostIndex?: number
+  opThreadPostCount?: number
   tags: Set<string>
   /**
    * Debug information for internal development
@@ -66,6 +72,8 @@ export type PostAgg = {
 
 export type PostAggs = HydrationMap<AtUriString, PostAgg>
 
+export type PostViewCounts = HydrationMap<AtUriString, number>
+
 export type Like = RecordInfo<LikeRecord>
 export type Likes = HydrationMap<AtUriString, Like>
 
@@ -100,8 +108,7 @@ export type FeedItem = {
   post: ItemRef
   repost?: ItemRef
   /**
-   * If true, overrides the `reason` with `app.bsky.feed.defs#reasonPin`. Used
-   * only in author feeds.
+   * If true, overrides the `reason` with `app.bsky.feed.defs#reasonPin`.
    */
   authorPinned?: boolean
 }
@@ -134,11 +141,23 @@ export class FeedHydrator {
               uris: need,
               viewerDid: viewer ?? undefined,
               processDynamicTagsForView: options.processDynamicTagsForView,
+              includeOpThreadMetadata: true,
             }
           : {
               uris: need,
+              includeOpThreadMetadata: true,
             },
       )
+      const opThreadMetadata = new Map<
+        string,
+        { index: number; count: number }
+      >()
+      for (const { uris } of res.opThreads) {
+        const count = uris.length
+        for (let i = 0; i < count; i++) {
+          opThreadMetadata.set(uris[i], { index: i + 1, count })
+        }
+      }
 
       for (let i = 0; i < need.length; i++) {
         const record = parseRecord(
@@ -150,6 +169,7 @@ export class FeedHydrator {
         const violatesEmbeddingRules = res.meta[i].violatesEmbeddingRules
         const hasThreadGate = res.meta[i].hasThreadGate
         const hasPostGate = res.meta[i].hasPostGate
+        const opThread = opThreadMetadata.get(need[i])
         const tags = new Set<string>(res.records[i].tags ?? [])
         const debug = { tags: Array.from(tags) }
 
@@ -162,6 +182,9 @@ export class FeedHydrator {
                 violatesEmbeddingRules,
                 hasThreadGate,
                 hasPostGate,
+                editedAt: parseDate(res.records[i].editedAt),
+                opThreadPostIndex: opThread?.index,
+                opThreadPostCount: opThread?.count,
                 tags,
                 debug,
               }
@@ -280,7 +303,7 @@ export class FeedHydrator {
     viewer: DidString | null,
   ): Promise<PostAggs> {
     const map: PostAggs = new HydrationMap()
-    if (!refs.length) map
+    if (!refs.length) return map
 
     const counts = await this.dataplane.getInteractionCounts({
       refs,
@@ -298,6 +321,41 @@ export class FeedHydrator {
     }
 
     return map
+  }
+
+  async getPostViewCounts(uris: AtUriString[]): Promise<PostViewCounts> {
+    const map: PostViewCounts = new HydrationMap()
+    if (!uris.length) return map
+
+    // @NOTE Share one budget across chunks and dataplane host retries.
+    const signal = AbortSignal.timeout(100)
+    try {
+      for (const batch of chunkArray(dedupeStrs(uris), 100)) {
+        const response = await this.dataplane.getFeatures(
+          {
+            store: FeatureStore.POST,
+            requests: batch.map((uid) => ({ uid, keys: ['unique_views'] })),
+          },
+          { signal },
+        )
+        const entities = new Map(
+          response.entities.map((entry) => [entry.uid, entry]),
+        )
+        for (const uri of batch) {
+          const feature = entities
+            .get(uri)
+            ?.features.find((f) => f.key === 'unique_views')
+          const value = feature?.value
+          if (value?.case !== 'sint64Val' && value?.case !== 'sintVal') continue
+          const count = Number(value.value)
+          if (Number.isSafeInteger(count) && count >= 100) map.set(uri, count)
+        }
+      }
+      return map
+    } catch (err) {
+      hydrationLogger.warn({ err }, 'failed to hydrate post view counts')
+      return new HydrationMap()
+    }
   }
 
   async getFeedGens(

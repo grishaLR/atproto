@@ -1,227 +1,168 @@
-import dns, { LookupAddress } from 'node:dns'
-import { LookupFunction } from 'node:net'
+import { type LookupFunction, isIP } from 'node:net'
 import ipaddr from 'ipaddr.js'
-import { Agent, Client } from 'undici'
 import {
-  Fetch,
-  FetchContext,
+  type Fetch,
+  type FetchContext,
   FetchRequestError,
+  type UrlPolicyReason,
   asRequest,
   extractUrl,
 } from '@atproto-labs/fetch'
-import { isUnicastIp } from './util.js'
+import { createDispatcherFetch } from './dispatch.js'
+import { createResolverLookup, systemDnsLookup } from './lookup.js'
+import { isUnicastIpHostname } from './util.js'
 
 const { IPv4, IPv6 } = ipaddr
 
-export type UnicastFetchWrapOptions<C = FetchContext> = {
+export type UnicastFetchOptions<C = FetchContext> = {
   fetch?: Fetch<C>
 
   /**
-   * ## ‼️ important security feature use with care
+   * Resolves hostnames at connect time. The unicast check is applied to
+   * whatever it returns, so a custom lookup cannot bypass it.
    *
-   * On older NodeJS version, the `dispatcher` init option is ignored when
-   * creating a new Request instance. It can only be passed through the fetch
-   * function directly.
+   * Pass `dns.lookup` to resolve them as the rest of the process does (e.g.
+   * through `/etc/hosts`), at the cost described in
+   * {@link createResolverLookup}.
    *
-   * Since this is a security feature, we need to ensure that the unicastLookup
-   * function is called to resolve the hostname to a unicast IP address.
+   * @note Must honor `options.all`: `net.connect` requests every address when
+   * `autoSelectFamily` is enabled, which is the default.
    *
-   * However, in the case a custom "fetch" function is passed here (fetch !==
-   * globalThis.fetch), we have no guarantee that the dispatcher will be used to
-   * make the request. Because of this, in such a case, we will use a one-time
-   * use dispatcher that checks that the provided fetch function indeed made use
-   * of the "unicastLookup" when a custom dispatch init function is used.
-   *
-   * Sadly, this means that we cannot use "keepAlive" connections, as the method
-   * used to ensure that "unicastLookup" gets called requires to create a new
-   * dispatcher for each request.
-   *
-   * If you can guarantee that the provided fetch function will make use of the
-   * "dispatcher" init option, you can set this flag to true, which will enable
-   * the use of a single agent (with keep-alive) for all requests.
-   *
-   * @default false
-   * @note This option has no effect on Node.js versions >= 20
+   * @default createResolverLookup()
    */
-  dangerouslyForceKeepAliveAgent?: boolean
+  lookup?: LookupFunction
 }
 
-// @TODO support other runtimes ?
-const SUPPORTS_REQUEST_INIT_DISPATCHER =
-  Number(process.versions.node.split('.')[0]) >= 20
+/**
+ * Rejects urls whose host is a literal non-unicast IP address.
+ *
+ * @note This is *not* redundant with {@link unicastLookup}: NodeJS does not
+ * perform DNS resolution for literal-IP hosts, so the connect-time lookup is
+ * never invoked for them. Without this check, a request to (or a redirect
+ * towards) `http://127.0.0.1/` would not be checked at all.
+ */
+export function checkUnicastPolicy(url: URL): UrlPolicyReason | undefined {
+  if (url.hostname && isUnicastIpHostname(url.hostname) === false) {
+    return 'Hostname is a non-unicast address'
+  }
+  return undefined
+}
 
 /**
  * @see {@link https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/}
  */
-export function unicastFetchWrap<C = FetchContext>({
+export function createUnicastFetch<C = FetchContext>({
   fetch = globalThis.fetch,
-  dangerouslyForceKeepAliveAgent = false,
-}: UnicastFetchWrapOptions<C>): Fetch<C> {
-  if (
-    SUPPORTS_REQUEST_INIT_DISPATCHER ||
-    dangerouslyForceKeepAliveAgent ||
-    fetch === globalThis.fetch
-  ) {
-    const dispatcher = new Agent({
-      connect: { lookup: unicastLookup },
-    })
+  lookup = createResolverLookup(),
+}: UnicastFetchOptions<C> = {}): Fetch<C> & AsyncDisposable {
+  const dispatchFetch = createDispatcherFetch<C>({
+    fetch,
+    checkUrl: checkUnicastPolicy,
+    lookup: createUnicastLookup({ lookup }),
+  })
 
-    return async function (input, init): Promise<Response> {
-      if (init?.dispatcher) {
-        throw new FetchRequestError(
-          asRequest(input, init),
-          500,
-          'SSRF protection cannot be used with a custom request dispatcher',
-        )
-      }
-
-      const url = extractUrl(input)
-
-      if (url.hostname && isUnicastIp(url.hostname) === false) {
-        throw new FetchRequestError(
-          asRequest(input, init),
-          400,
-          'Hostname is a non-unicast address',
-        )
-      }
-
-      if (SUPPORTS_REQUEST_INIT_DISPATCHER) {
-        // @ts-expect-error non-standard option
-        const request = new Request(input, { ...init, dispatcher })
-        return fetch.call(this, request)
-      } else {
-        // @ts-expect-error non-standard option
-        return fetch.call(this, input, { ...init, dispatcher })
-      }
+  const wrappedFetch: Fetch<C> = async function (
+    input,
+    init,
+  ): Promise<Response> {
+    // @NOTE The dispatcher guard already applies this check to every request,
+    // including redirect hops. It is repeated here so that a rejection of the
+    // *initial* url happens before any body is consumed, and so that the error
+    // carries the caller's own Request.
+    const reason = checkUnicastPolicy(extractUrl(input))
+    if (reason) {
+      const request = asRequest(input, init)
+      await request.body?.cancel()
+      const cause = new FetchRequestError(request, 400, reason)
+      // @NOTE Use Whatwg style errors so that the error is similar whether
+      // caused by this line of an error caused by the lookup function
+      throw new TypeError('fetch failed', { cause })
     }
-  } else {
-    return async function (input, init): Promise<Response> {
-      if (init?.dispatcher) {
-        throw new FetchRequestError(
-          asRequest(input, init),
-          500,
-          'SSRF protection cannot be used with a custom request dispatcher',
-        )
-      }
 
-      const url = extractUrl(input)
-
-      if (!url.hostname) {
-        return fetch.call(this, input, init)
-      }
-
-      switch (isUnicastIp(url.hostname)) {
-        case true: {
-          // hostname is a unicast address, safe to proceed.
-          return fetch.call(this, input, init)
-        }
-
-        case false: {
-          throw new FetchRequestError(
-            asRequest(input, init),
-            400,
-            'Hostname is a non-unicast address',
-          )
-        }
-
-        case undefined: {
-          // hostname is a domain name, let's create a new dispatcher that
-          // will 1) use the unicastLookup function to resolve the hostname
-          // and 2) allow us to check that the lookup function was indeed
-          // called.
-
-          let didLookup = false
-          const dispatcher = new Client(url.origin, {
-            // Do *not* enable H2 here, as it will cause an error (the
-            // client will terminate the connection before the response is
-            // consumed).
-            // https://github.com/nodejs/undici/issues/3671
-            connect: {
-              keepAlive: false, // Client will be used once
-              lookup(...args) {
-                didLookup = true
-                unicastLookup(...args)
-              },
-            },
-          })
-
-          try {
-            const headers = new Headers(init?.headers)
-            headers.set('connection', 'close') // Proactively close the connection
-
-            const response = await fetch.call(this, input, {
-              ...init,
-              headers,
-              // @ts-expect-error non-standard option
-              dispatcher,
-            })
-
-            if (!didLookup) {
-              // We need to ensure that the body is discarded. We can either
-              // consume the whole body (for await loop) in order to keep the
-              // socket alive, or cancel the request. Since we sent "connection:
-              // close", there is no point in consuming the whole response
-              // (which would cause un-necessary bandwidth).
-              //
-              // https://undici.nodejs.org/#/?id=garbage-collection
-              await response.body?.cancel()
-
-              // If you encounter this error, either upgrade to Node.js >=21 or
-              // make sure that the dispatcher passed through the requestInit
-              // object ends up being used to make the request.
-
-              // eslint-disable-next-line no-unsafe-finally
-              throw new FetchRequestError(
-                asRequest(input, init),
-                500,
-                'Unable to enforce SSRF protection',
-              )
-            }
-
-            return response
-          } finally {
-            // Free resources (we cannot await here since the response was not
-            // consumed yet).
-            void dispatcher.close().catch((err) => {
-              // No biggie, but let's still log it
-              console.warn('Failed to close dispatcher', err)
-            })
-          }
-        }
-      }
-    }
+    return dispatchFetch.call(this, input, init)
   }
+
+  Object.defineProperty(wrappedFetch, Symbol.asyncDispose, {
+    value: async () => dispatchFetch[Symbol.asyncDispose](),
+    enumerable: false,
+    configurable: true,
+  })
+
+  return wrappedFetch as Fetch<C> & AsyncDisposable
 }
 
-export function unicastLookup(
-  hostname: string,
-  options: dns.LookupOptions,
-  callback: Parameters<LookupFunction>[2],
-) {
-  if (isLocalHostname(hostname)) {
-    callback(new Error('Hostname is not a public domain'), [])
-    return
-  }
+/**
+ * {@link createUnicastLookup} over the system's `dns.lookup`, which hosts users
+ * name are better not resolved with: see {@link createResolverLookup}.
+ */
+export const unicastLookup: LookupFunction = createUnicastLookup({
+  lookup: systemDnsLookup,
+})
 
-  dns.lookup(hostname, options, (err, address, family) => {
-    if (err) {
-      callback(err, address, family)
-    } else {
+export type CreateUnicastLookupOptions = {
+  lookup?: LookupFunction
+}
+
+/**
+ * Applies the unicast check to the addresses returned by {@link lookup}
+ * ({@link createResolverLookup} by default).
+ *
+ * @note A custom lookup's result is not trusted to be well formed: an address
+ * that is not a valid IP is rejected (rather than thrown on, which would
+ * escape as an uncaught exception from an asynchronous callback), and the
+ * family is derived from the address rather than taken from the lookup.
+ */
+export function createUnicastLookup({
+  lookup = createResolverLookup(),
+}: CreateUnicastLookupOptions = {}): LookupFunction {
+  return (hostname, options, callback) => {
+    if (isLocalHostname(hostname)) {
+      callback(new Error('Hostname is not a public domain'), [])
+      return
+    }
+
+    lookup(hostname, options, (err, address, family) => {
+      if (err) {
+        callback(err, address, family)
+        return
+      }
+
       const ips = Array.isArray(address)
-        ? address.map(parseLookupAddress)
-        : [parseLookupAddress({ address, family })]
+        ? address.map((entry) => parseLookupAddress(entry?.address))
+        : [parseLookupAddress(address)]
 
-      if (ips.some(isNotUnicast)) {
+      if (ips.length === 0) {
+        // @NOTE `net.connect` throws an uncaught exception when an `all`
+        // lookup succeeds without any address.
+        callback(
+          new Error('Hostname did not resolve to any address'),
+          address,
+          family,
+        )
+      } else if (ips.includes(null)) {
+        callback(
+          new Error('Hostname resolved to an invalid address'),
+          address,
+          family,
+        )
+      } else if (ips.some(isNotUnicast)) {
         callback(
           new Error('Hostname resolved to non-unicast address'),
           address,
           family,
         )
+      } else if (Array.isArray(address)) {
+        // @NOTE `net.connect` dials each address by its family, which is
+        // derived from the address here too.
+        callback(
+          null,
+          address.map((entry) => ({ ...entry, family: isIP(entry.address) })),
+        )
       } else {
-        callback(null, address, family)
+        callback(null, address, isIP(address))
       }
-    }
-  })
+    })
+  }
 }
 
 /**
@@ -243,15 +184,25 @@ function isLocalHostname(hostname: string): boolean {
   )
 }
 
-function isNotUnicast(ip: ipaddr.IPv4 | ipaddr.IPv6): boolean {
-  return ip.range() !== 'unicast'
+function isNotUnicast(ip: ipaddr.IPv4 | ipaddr.IPv6 | null): boolean {
+  return ip?.range() !== 'unicast'
 }
 
-function parseLookupAddress({
-  address,
-  family,
-}: LookupAddress): ipaddr.IPv4 | ipaddr.IPv6 {
-  const ip = family === 4 ? IPv4.parse(address) : IPv6.parse(address)
+function parseLookupAddress(
+  address: unknown,
+): ipaddr.IPv4 | ipaddr.IPv6 | null {
+  // @NOTE The address comes from a caller-provided lookup, so its type is not
+  // guaranteed. `isIP` coerces its argument to a string (accepting e.g. an
+  // `ipaddr.js` object) while `ipaddr.parse` throws on anything but a string,
+  // which would escape the lookup callback as an uncaught exception.
+  if (typeof address !== 'string') return null
+
+  // @NOTE `isIP` is the check `net.connect` applies to the address it dials,
+  // and is stricter than `ipaddr.parse`, which reads `010.0.0.1` as `8.0.0.1`.
+  const version = isIP(address)
+  if (version === 0) return null
+
+  const ip = version === 4 ? IPv4.parse(address) : IPv6.parse(address)
 
   if (ip instanceof IPv6 && ip.isIPv4MappedAddress()) {
     return ip.toIPv4Address()

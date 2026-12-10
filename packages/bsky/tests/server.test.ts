@@ -1,62 +1,30 @@
 import { once } from 'node:events'
-import { AddressInfo } from 'node:net'
+import type { AddressInfo } from 'node:net'
 import { finished } from 'node:stream/promises'
-import express from 'express'
 import { request } from 'undici'
-import { TestNetwork, basicSeed } from '@atproto/dev-env'
-import { handler as errorHandler } from '../src/error'
-import { startServer } from './_util'
+import { describe, expect, onTestFinished } from 'vitest'
+import { postsTest } from './_fixtures.js'
+
+const it = postsTest
 
 describe('server', () => {
-  let network: TestNetwork
-  let alice: string
+  it.beforeEach(({ network }) => network.processAll())
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_server',
-    })
-    const sc = network.getSeedClient()
-    await basicSeed(sc)
-    await network.processAll()
-    alice = sc.dids.alice
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('preserves 404s.', async () => {
+  it('preserves 404s.', async ({ network }) => {
     const response = await fetch(`${network.bsky.url}/unknown`)
     expect(response.status).toEqual(404)
   })
 
-  it('error handler turns unknown errors into 500s.', async () => {
-    const app = express()
-    app.get('/oops', () => {
-      throw new Error('Oops!')
-    })
-    app.use(errorHandler)
-    const { origin, stop } = await startServer(app)
-    try {
-      const response = await fetch(new URL(`/oops`, origin))
-      expect(response.status).toEqual(500)
-      await expect(response.json()).resolves.toEqual({
-        error: 'InternalServerError',
-        message: 'Internal Server Error',
-      })
-    } finally {
-      await stop()
-    }
-  })
-
-  it('healthcheck succeeds when database is available.', async () => {
+  it('healthcheck succeeds when database is available.', async ({
+    network,
+  }) => {
     const response = await fetch(`${network.bsky.url}/xrpc/_health`)
     expect(response.status).toEqual(200)
     await expect(response.json()).resolves.toEqual({ version: 'unknown' })
   })
 
   // TODO(bsky) check on a different endpoint that accepts json, currently none.
-  it.skip('limits size of json input.', async () => {
+  it.skip('limits size of json input.', async ({ network }) => {
     const response = await fetch(
       `${network.bsky.url}/xrpc/com.atproto.repo.createRecord`,
       {
@@ -73,7 +41,8 @@ describe('server', () => {
     })
   })
 
-  it('compresses large json responses', async () => {
+  it('compresses large json responses', async ({ network, sc }) => {
+    const { alice } = sc.dids
     const res = await request(
       `${network.bsky.url}/xrpc/app.bsky.feed.getTimeline`,
       {
@@ -89,7 +58,7 @@ describe('server', () => {
     expect(res.headers['content-encoding']).toEqual('gzip')
   })
 
-  it('does not compress small payloads', async () => {
+  it('does not compress small payloads', async ({ network }) => {
     const res = await request(`${network.bsky.url}/xrpc/_health`, {
       headers: { 'accept-encoding': 'gzip' },
     })
@@ -99,21 +68,42 @@ describe('server', () => {
     expect(res.headers['content-encoding']).toBeUndefined()
   })
 
-  it('healthcheck fails when dataplane is unavailable.', async () => {
-    const { port } = network.bsky.dataplane.server.address() as AddressInfo
-    await network.bsky.dataplane.destroy()
+  // @NOTE The handlers are unit tested in src: these check that the app
+  // mounts the sitemap router and registers the XRPC method.
+  it('mounts the sitemap router.', async ({ network }) => {
+    const response = await fetch(
+      `${network.bsky.url}/external/sitemap/users.xml.gz`,
+    )
+    expect(response.status).toEqual(200)
+    expect(response.headers.get('content-type')).toEqual('application/gzip')
+  })
 
-    try {
-      const response = await fetch(`${network.bsky.url}/xrpc/_health`)
-      expect(response.status).toEqual(503)
-      await expect(response.json()).resolves.toEqual({
-        version: 'unknown',
-        error: 'Service Unavailable',
-      })
-    } finally {
-      // restart dataplane server to allow test suite to cleanup
-      network.bsky.dataplane.server.listen(port)
-      await once(network.bsky.dataplane.server, 'listening')
-    }
+  it('serves app.bsky.unspecced.getConfig.', async ({ network }) => {
+    const agent = network.bsky.getAgent()
+    const res = await agent.app.bsky.unspecced.getConfig()
+    expect(res.data).not.toHaveProperty('liveNow')
+  })
+
+  it('healthcheck fails when dataplane is unavailable.', async ({
+    network,
+  }) => {
+    const { server } = network.bsky.dataplane
+    const { port } = server.address() as AddressInfo
+    server.closeAllConnections()
+    // @NOTE Not dataplane.destroy(): its terminator only runs once, so the
+    // restarted server would be left listening when the network closes.
+    await server[Symbol.asyncDispose]()
+    // restart dataplane server to allow test suite to cleanup
+    onTestFinished(async () => {
+      server.listen(port)
+      await once(server, 'listening')
+    })
+
+    const response = await fetch(`${network.bsky.url}/xrpc/_health`)
+    expect(response.status).toEqual(503)
+    await expect(response.json()).resolves.toEqual({
+      version: 'unknown',
+      error: 'Service Unavailable',
+    })
   })
 })

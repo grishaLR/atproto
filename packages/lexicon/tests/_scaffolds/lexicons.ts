@@ -1,4 +1,4 @@
-import { LexiconDoc } from '../../src/index'
+import type { LexiconDoc } from '../../src/index.js'
 
 const lexicons: LexiconDoc[] = [
   {
@@ -535,6 +535,21 @@ const lexicons: LexiconDoc[] = [
               minLength: 2,
               maxLength: 4,
             },
+          },
+        },
+      },
+    },
+  },
+  {
+    lexicon: 1,
+    id: 'com.example.spaceRef',
+    defs: {
+      main: {
+        type: 'record',
+        record: {
+          type: 'object',
+          properties: {
+            space: { type: 'string', format: 'space-ref' },
           },
         },
       },

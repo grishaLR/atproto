@@ -1,13 +1,25 @@
-// @TODO replace with OidcUserinfo
-export type Account = {
-  sub: string
-  aud: string | [string, ...string[]]
+import type {
+  AtIdentifierString,
+  DidString,
+  HandleString,
+  ISODatetimeString,
+} from '@atproto/syntax'
 
+export type EmailString = `${string}@${string}`
+export type IdentifierString = `${string}@${string}` | AtIdentifierString
+
+export type { DidString }
+
+export type Account = {
+  did: DidString
+  pds: DidString
+  deactivated: boolean
   locale?: string
-  email?: string
-  email_verified?: boolean
+  email?: EmailString
+  emailVerified?: boolean
+  emailAuthFactor?: boolean
   name?: string
-  preferred_username?: string
+  handle?: HandleString
   picture?: string
 }
 
@@ -21,7 +33,6 @@ export type Session = {
   info?: never // Prevent relying on this in the frontend
 
   loginRequired: boolean
-  consentRequired?: boolean
 }
 
 export type MultiLangString = Record<string, string | undefined>
@@ -32,10 +43,22 @@ export type LinkDefinition = {
   rel?: string
 }
 
+/**
+ * Terms (e.g. a terms of service and a privacy policy) the service asks the
+ * user to agree to before authorizing a client, on top of its own terms.
+ */
+export type AuthorizationTerms = {
+  /**
+   * Identifies these terms when the user accepts them. Use a new identifier
+   * for a new version of the terms.
+   */
+  id: string
+  /** The documents the user agrees to. */
+  links: LinkDefinition[]
+}
+
 export type DeviceMetadata = {
   userAgent: string | null
   ipAddress: string
-  lastSeenAt: ISODateString
+  lastSeenAt: ISODatetimeString
 }
-
-export type ISODateString = `${string}T${string}Z`

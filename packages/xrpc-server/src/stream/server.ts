@@ -1,11 +1,30 @@
-import { IncomingMessage } from 'node:http'
-import { ServerOptions, WebSocket, WebSocketServer } from 'ws'
-import { CloseCode, DisconnectError } from '@atproto/ws-client'
-import { ErrorFrame, Frame } from './frames'
-import { logger } from './logger'
+import type { IncomingMessage } from 'node:http'
+import { type ServerOptions, type WebSocket, WebSocketServer } from 'ws'
+import { CloseCode } from '@atproto/ws-client'
+import { ErrorFrame, type Frame } from './frames.js'
+import { logger } from './logger.js'
 
-export class XrpcStreamServer {
-  wss: WebSocketServer
+// @ts-expect-error Symbol.asyncDispose Nodejs <24
+Symbol.asyncDispose ??= Symbol.for('Symbol.asyncDispose')
+
+/**
+ * Thrown by a subscription handler to end the stream with a specific close code.
+ * A server-side concept: it describes how this server closes a connection it is
+ * serving, so it lives here rather than in the client package, which owned it by
+ * accident.
+ */
+export class DisconnectError extends Error {
+  constructor(
+    public wsCode: CloseCode = CloseCode.Policy,
+    public xrpcCode?: string,
+  ) {
+    super()
+  }
+}
+
+export class XrpcStreamServer implements AsyncDisposable {
+  readonly wss: WebSocketServer
+
   constructor(opts: ServerOptions & { handler: Handler }) {
     const { handler, ...serverOpts } = opts
     this.wss = new WebSocketServer(serverOpts)
@@ -41,6 +60,15 @@ export class XrpcStreamServer {
         }
       }
       socket.close(CloseCode.Normal)
+    })
+  }
+
+  async [Symbol.asyncDispose]() {
+    await new Promise<void>((resolve, reject) => {
+      this.wss.close((err) => {
+        if (err) return reject(err)
+        resolve(undefined)
+      })
     })
   }
 }

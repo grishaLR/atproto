@@ -1,19 +1,22 @@
 import { once } from 'node:events'
-import { Server, createServer } from 'node:http'
-import { AddressInfo } from 'node:net'
-import express, { Application } from 'express'
+import { type Server, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import express, { type Application } from 'express'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { describe, expect } from 'vitest'
 import {
-  AppBskyUnspeccedGetOnboardingSuggestedUsersSkeleton,
-  AtpAgent,
+  type AppBskyUnspeccedGetOnboardingSuggestedUsersSkeleton,
   ids,
 } from '@atproto/api'
-import { SeedClient, TestNetwork } from '@atproto/dev-env'
+import type { SeedClient } from '@atproto/dev-env'
+import type { DidString, HandleString } from '@atproto/syntax'
+import { networkTest } from '../_fixtures.js'
 
 type User = {
   id: string
-  did: string
+  did: DidString
   email: string
-  handle: string
+  handle: HandleString
   password: string
   displayName: string
   description: string
@@ -41,8 +44,6 @@ const users = {
   followedUser: createUser('followed-user'),
 }
 
-type Users = typeof users
-
 async function seed(sc: SeedClient) {
   const u = structuredClone(users)
 
@@ -59,48 +60,43 @@ async function seed(sc: SeedClient) {
   return { users: u }
 }
 
-describe('getSuggestedOnboardingUsers', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-  let seededUsers: Users
-  let mockServer: MockServer
-
-  beforeAll(async () => {
-    mockServer = new MockServer()
+const it = networkTest
+  .extend('mockServer', { scope: 'file' }, async ({}, { onCleanup }) => {
+    await using stack = new AsyncDisposableStack()
+    const mockServer = stack.use(new MockServer())
     await mockServer.listen()
-
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_tests_get_suggested_onboarding_users',
-      bsky: {
-        suggestionsUrl: mockServer.url,
-        suggestionsApiKey: 'test',
-      },
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-
-    const result = await seed(sc)
-    seededUsers = result.users
-
-    await network.processAll()
+    const cleanup = stack.move()
+    onCleanup(() => cleanup.disposeAsync())
+    return mockServer
+  })
+  .extend('networkOptions', { scope: 'file' }, ({ mockServer }) => ({
+    bsky: {
+      suggestionsUrl: mockServer.url,
+      suggestionsApiKey: 'test',
+    },
+  }))
+  // The seed returns the users the tests read.
+  .extend('seededUsers', { scope: 'file' }, async ({ network }) => {
+    const result = await seed(network.getSeedClient())
+    return result.users
   })
 
-  afterAll(async () => {
-    await network.close()
-    await mockServer.stop()
-  })
+describe('getSuggestedOnboardingUsers', () => {
+  it.beforeEach(({ network }) => network.processAll())
 
   describe(`basic handling`, () => {
-    beforeAll(() => {
+    it.beforeAll(({ mockServer, seededUsers }) => {
       mockServer.mockedDids.set('suggestedUser', seededUsers.suggestedUser.did)
+      return () => {
+        mockServer.mockedDids.delete('suggestedUser')
+      }
     })
 
-    afterAll(() => {
-      mockServer.mockedDids.delete('suggestedUser')
-    })
-
-    it(`returns users for non-blocking viewer`, async () => {
+    it(`returns users for non-blocking viewer`, async ({
+      network,
+      seededUsers,
+    }) => {
+      const agent = network.bsky.getAgent()
       const { data } =
         await agent.app.bsky.unspecced.getSuggestedOnboardingUsers(undefined, {
           headers: await network.serviceHeaders(
@@ -114,7 +110,11 @@ describe('getSuggestedOnboardingUsers', () => {
       expect(actor).toBeDefined()
     })
 
-    it(`does not return user if blocked by viewer`, async () => {
+    it(`does not return user if blocked by viewer`, async ({
+      network,
+      seededUsers,
+    }) => {
+      const agent = network.bsky.getAgent()
       const { data } =
         await agent.app.bsky.unspecced.getSuggestedOnboardingUsers(undefined, {
           headers: await network.serviceHeaders(
@@ -128,7 +128,12 @@ describe('getSuggestedOnboardingUsers', () => {
       expect(actor).not.toBeDefined()
     })
 
-    it(`does not return users that viewer already follows`, async () => {
+    it(`does not return users that viewer already follows`, async ({
+      network,
+      mockServer,
+      seededUsers,
+    }) => {
+      const agent = network.bsky.getAgent()
       mockServer.mockedDids.set('followedUser', seededUsers.followedUser.did)
       const { data } =
         await agent.app.bsky.unspecced.getSuggestedOnboardingUsers(undefined, {
@@ -146,15 +151,19 @@ describe('getSuggestedOnboardingUsers', () => {
   })
 })
 
-class MockServer {
+class MockServer implements AsyncDisposable {
   app: Application
   server: Server
+  terminator: HttpTerminator
 
   mockedDids = new Map<string, string>()
 
   constructor() {
     this.app = this.createApp()
     this.server = createServer(this.app)
+    this.terminator = createHttpTerminator({
+      server: this.server,
+    })
   }
 
   async listen(port?: number) {
@@ -163,8 +172,11 @@ class MockServer {
   }
 
   async stop() {
-    this.server.close()
-    await once(this.server, 'close')
+    await this.terminator.terminate()
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.stop()
   }
 
   get url() {

@@ -1,7 +1,9 @@
-import { LexMap, TypedObjectSchema, lexStringify } from '@atproto/lex'
-import { BsyncClient } from './bsync'
+import type { LexMap } from '@atproto/lex-data'
+import { lexStringify } from '@atproto/lex-json'
+import type { TypedObjectSchema } from '@atproto/lex-schema'
+import type { BsyncClient } from './bsync.js'
 import { app } from './lexicons/index.js'
-import { Method } from './proto/bsync_pb'
+import { Method } from './proto/bsync_pb.js'
 
 export const Namespaces = {
   AppBskyAgeassuranceDefsEvent: app.bsky.ageassurance.defs.event,

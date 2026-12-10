@@ -1,15 +1,20 @@
 import { DAY, MINUTE } from '@atproto/common'
-import { DidString, HandleString, INVALID_HANDLE } from '@atproto/syntax'
+import {
+  type DidString,
+  type HandleString,
+  INVALID_HANDLE,
+} from '@atproto/syntax'
 import {
   AuthRequiredError,
-  MethodRateLimit,
-  Server,
+  type MethodRateLimit,
+  type Server,
 } from '@atproto/xrpc-server'
-import { formatAccountStatus } from '../../../../account-manager/account-manager'
-import { OLD_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt'
-import { AppContext } from '../../../../context'
+import { formatAccountStatus } from '../../../../account-manager/account-manager.js'
+import { OLD_PASSWORD_MAX_LENGTH } from '../../../../account-manager/helpers/scrypt.js'
+import type { AppContext } from '../../../../context.js'
+import { events } from '../../../../events.js'
 import { com } from '../../../../lexicons/index.js'
-import { didDocForSession } from './util'
+import { didDocForSession } from './util.js'
 
 export default function (server: Server, ctx: AppContext) {
   const { entrywayClient } = ctx
@@ -54,8 +59,24 @@ export default function (server: Server, ctx: AppContext) {
           )
         }
 
+        // @TODO get the locale somehow (either by adding a field in the request
+        // body, or by using the `Accept-Language` header).
+        const locale = undefined
+
+        // @NOTE No translation needed for the second-factor challenge: `login()`
+        // throws `AuthFactorRequiredError`, already an `AuthRequiredError`
+        // carrying this method's declared `AuthFactorTokenRequired` error name.
+        //
+        // @NOTE Pass only this method's declared inputs to `login()`. Lexicon
+        // objects are open, so `body` can carry properties the schema does not
+        // declare, and spreading it would hand those to `login()` as options.
         const { user, isSoftDeleted, appPassword } =
-          await ctx.accountManager.login(body)
+          await ctx.accountManager.login({
+            identifier: body.identifier,
+            password: body.password,
+            authFactorToken: body.authFactorToken,
+            locale,
+          })
 
         if (!body.allowTakendown && isSoftDeleted) {
           throw new AuthRequiredError(
@@ -75,6 +96,11 @@ export default function (server: Server, ctx: AppContext) {
 
         const { status, active } = formatAccountStatus(user)
 
+        events.sessionCreated({
+          source: com.atproto.server.createSession.$lxm,
+          did: user.did,
+        })
+
         return {
           encoding: 'application/json',
           body: {
@@ -87,6 +113,7 @@ export default function (server: Server, ctx: AppContext) {
             handle: (user.handle ?? INVALID_HANDLE) as HandleString,
             email: user.email ?? undefined,
             emailConfirmed: !!user.emailConfirmedAt,
+            emailAuthFactor: !!user.emailAuthFactorAt,
             active,
             status,
           },

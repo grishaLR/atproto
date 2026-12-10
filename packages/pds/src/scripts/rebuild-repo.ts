@@ -1,7 +1,7 @@
 import assert from 'node:assert'
 import readline from 'node:readline/promises'
 import { TID } from '@atproto/common'
-import { DidString, isDidString } from '@atproto/lex'
+import { type DidString, isDidString } from '@atproto/lex-schema'
 import {
   BlockMap,
   CidSet,
@@ -9,9 +9,9 @@ import {
   MemoryBlockstore,
   signCommit,
 } from '@atproto/repo'
-import { AccountManager } from '../account-manager/account-manager'
-import { ActorStore } from '../actor-store/actor-store'
-import { Sequencer } from '../sequencer'
+import type { AccountManager } from '../account-manager/account-manager.js'
+import type { ActorStore } from '../actor-store/actor-store.js'
+import type { Sequencer } from '../sequencer/index.js'
 
 export interface RebuildContext {
   sequencer: Sequencer
@@ -61,7 +61,7 @@ export const rebuildRepo = async (
       }
     }
     const mstCids = await mst.allCids()
-    const toDelete = new CidSet(existingCids.toList()).subtractSet(mstCids)
+    const toDelete = new CidSet(existingCids).subtractSet(mstCids)
     const newCommit = await signCommit(
       {
         did,
@@ -76,8 +76,8 @@ export const rebuildRepo = async (
 
     if (promptUser) {
       console.log('Record count: ', records.length)
-      console.log('Existing blocks: ', existingCids.toList().length)
-      console.log('Deleting blocks:', toDelete.toList().length)
+      console.log('Existing blocks: ', existingCids.size)
+      console.log('Deleting blocks:', toDelete.size)
       console.log('Adding blocks: ', newBlocks.size)
 
       const shouldContinue = await promptContinue()
@@ -86,7 +86,7 @@ export const rebuildRepo = async (
       }
     }
 
-    await store.repo.storage.deleteMany(toDelete.toList())
+    await store.repo.storage.deleteMany(toDelete)
     await store.repo.storage.putMany(newBlocks, rev)
     await store.repo.storage.updateRoot(commitCid, rev)
     return {
@@ -106,7 +106,7 @@ export const rebuildRepo = async (
   const syncData = await ctx.actorStore.read(did, (store) =>
     store.repo.getSyncEventData(),
   )
-  await ctx.sequencer.sequenceSyncEvt(did, syncData)
+  await ctx.sequencer.sequenceSync(did, syncData)
 }
 
 const promptContinue = async (): Promise<boolean> => {

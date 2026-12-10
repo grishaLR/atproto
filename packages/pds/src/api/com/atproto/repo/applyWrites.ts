@@ -3,19 +3,19 @@ import { WriteOpAction } from '@atproto/repo'
 import {
   AuthRequiredError,
   InvalidRequestError,
-  Server,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { AppContext } from '../../../../context.js'
 import { com } from '../../../../lexicons/index.js'
-import { dbLogger } from '../../../../logger'
+import { dbLogger } from '../../../../logger.js'
 import {
   BadCommitSwapError,
-  InvalidRecordError,
-  PreparedWrite,
+  type PreparedWrite,
   prepareCreate,
   prepareDelete,
   prepareUpdate,
-} from '../../../../repo'
+} from '../../../../repo/index.js'
+import { recordWriteInputOptions } from '../../../record-input.js'
 
 const ratelimitPoints = ({
   input,
@@ -64,6 +64,12 @@ export default function (server: Server, ctx: AppContext) {
         calcPoints: ratelimitPoints,
       },
     ],
+
+    opts: {
+      jsonLimit: 1_000_000,
+      // Records are at body.writes[i].value
+      inputProcessingOptions: recordWriteInputOptions(3),
+    },
 
     handler: async ({ input, auth }) => {
       const { repo, validate, swapCommit, writes } = input.body
@@ -118,47 +124,39 @@ export default function (server: Server, ctx: AppContext) {
       }
 
       // @NOTE should preserve order of ts.writes for final use in response
-      let preparedWrites: PreparedWrite[]
-      try {
-        preparedWrites = await Promise.all(
-          writes.map(async (write, i) => {
-            if (com.atproto.repo.applyWrites.create.$isTypeOf(write)) {
-              return prepareCreate({
-                did,
-                collection: write.collection,
-                record: write.value,
-                rkey: write.rkey,
-                validate,
-                validationPath: ['writes', i, 'record'],
-              })
-            } else if (com.atproto.repo.applyWrites.update.$isTypeOf(write)) {
-              return prepareUpdate({
-                did,
-                collection: write.collection,
-                record: write.value,
-                rkey: write.rkey,
-                validate,
-                validationPath: ['writes', i, 'record'],
-              })
-            } else if (com.atproto.repo.applyWrites.delete.$isTypeOf(write)) {
-              return prepareDelete({
-                did,
-                collection: write.collection,
-                rkey: write.rkey,
-              })
-            } else {
-              throw new InvalidRequestError(
-                `Action not supported: ${write['$type']}`,
-              )
-            }
-          }),
-        )
-      } catch (err) {
-        if (err instanceof InvalidRecordError) {
-          throw new InvalidRequestError(err.message)
-        }
-        throw err
-      }
+      const preparedWrites: PreparedWrite[] = await Promise.all(
+        writes.map(async (write, i) => {
+          if (com.atproto.repo.applyWrites.create.$isTypeOf(write)) {
+            return prepareCreate({
+              did,
+              collection: write.collection,
+              record: write.value,
+              rkey: write.rkey,
+              validate,
+              validationPath: ['writes', i, 'record'],
+            })
+          } else if (com.atproto.repo.applyWrites.update.$isTypeOf(write)) {
+            return prepareUpdate({
+              did,
+              collection: write.collection,
+              record: write.value,
+              rkey: write.rkey,
+              validate,
+              validationPath: ['writes', i, 'record'],
+            })
+          } else if (com.atproto.repo.applyWrites.delete.$isTypeOf(write)) {
+            return prepareDelete({
+              did,
+              collection: write.collection,
+              rkey: write.rkey,
+            })
+          } else {
+            throw new InvalidRequestError(
+              `Action not supported: ${write['$type']}`,
+            )
+          }
+        }),
+      )
 
       const swapCommitCid = swapCommit ? parseCid(swapCommit) : undefined
 

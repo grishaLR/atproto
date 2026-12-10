@@ -1,39 +1,28 @@
-import { isModEventDivert } from '@atproto/api/dist/client/types/tools/ozone/moderation/defs'
+import type { DidString } from '@atproto/lex-schema'
 import {
   AuthRequiredError,
   ForbiddenError,
   InvalidRequestError,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AdminTokenOutput, ModeratorOutput } from '../../auth-verifier'
-import { AppContext } from '../../context'
-import { Server } from '../../lexicon'
-import { ids } from '../../lexicon/lexicons'
+import type { AdminTokenOutput, ModeratorOutput } from '../../auth-verifier.js'
+import type { AppContext } from '../../context.js'
+import { app, com, tools } from '../../lexicons/index.js'
+import { httpLogger } from '../../logger.js'
+import { processReportAction } from '../../mod-service/report.js'
 import {
-  ModEventTag,
-  isAgeAssuranceEvent,
-  isAgeAssuranceOverrideEvent,
-  isAgeAssurancePurgeEvent,
-  isModEventAcknowledge,
-  isModEventEmail,
-  isModEventLabel,
-  isModEventMuteReporter,
-  isModEventReport,
-  isModEventReverseTakedown,
-  isModEventTag,
-  isModEventTakedown,
-  isModEventUnmuteReporter,
-  isRevokeAccountCredentialsEvent,
-} from '../../lexicon/types/tools/ozone/moderation/defs'
-import { HandlerInput } from '../../lexicon/types/tools/ozone/moderation/emitEvent'
-import { httpLogger } from '../../logger'
-import { processReportAction } from '../../mod-service/report'
-import { subjectFromInput } from '../../mod-service/subject'
-import { SettingService } from '../../setting/service'
-import { TagService } from '../../tag-service'
-import { getTagForReport } from '../../tag-service/util'
-import { retryHttp } from '../../util'
-import { getEventType } from '../util'
-import { assertProtectedTagAction, getProtectedTags } from './util'
+  CHAT_CONVO_COLLECTION,
+  CHAT_MESSAGE_COLLECTION,
+  subjectFromInput,
+} from '../../mod-service/subject.js'
+import { handleReportUpdate } from '../../report/handle-report-update.js'
+import { getEventActivityMetadata } from '../../report/metadata.js'
+import type { SettingService } from '../../setting/service.js'
+import { TagService } from '../../tag-service/index.js'
+import { getTagForReport } from '../../tag-service/util.js'
+import { retryHttp } from '../../util.js'
+import { getEventType } from '../util.js'
+import { assertProtectedTagAction, getProtectedTags } from './util.js'
 
 const handleModerationEvent = async ({
   ctx,
@@ -41,7 +30,7 @@ const handleModerationEvent = async ({
   auth,
 }: {
   ctx: AppContext
-  input: HandlerInput
+  input: { body: tools.ozone.moderation.emitEvent.$InputBody }
   auth: ModeratorOutput | AdminTokenOutput
 }) => {
   const access = auth.credentials
@@ -53,20 +42,98 @@ const handleModerationEvent = async ({
   const moderationService = ctx.modService(db)
   const settingService = ctx.settingService(db)
   const { event, externalId } = input.body
-  const isAcknowledgeEvent = isModEventAcknowledge(event)
-  const isTakedownEvent = isModEventTakedown(event)
-  const isReverseTakedownEvent = isModEventReverseTakedown(event)
-  const isLabelEvent = isModEventLabel(event)
+  const isAcknowledgeEvent =
+    tools.ozone.moderation.defs.modEventAcknowledge.$isTypeOf(event)
+  const isTakedownEvent =
+    tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event)
+  const isReverseTakedownEvent =
+    tools.ozone.moderation.defs.modEventReverseTakedown.$isTypeOf(event)
+  const isLabelEvent =
+    tools.ozone.moderation.defs.modEventLabel.$isTypeOf(event)
   const subject = subjectFromInput(
     input.body.subject,
     input.body.subjectBlobCids,
   )
 
-  if (isAgeAssuranceEvent(event) && !subject.isRepo()) {
+  if (subject.isMessage() && isLabelEvent) {
+    throw new InvalidRequestError(
+      'Message labels are not supported; apply labels to the account instead',
+    )
+  }
+
+  if (
+    input.body.reportAction?.subjects !== undefined &&
+    input.body.reportAction?.subjectTypes !== undefined
+  ) {
+    throw new InvalidRequestError(
+      'reportAction subjects and subjectTypes are mutually exclusive',
+    )
+  }
+
+  if (input.body.reportAction?.allOwned) {
+    if (!subject.isRepo()) {
+      throw new InvalidRequestError('allOwned requires an account subject')
+    }
+    if (
+      handleReportUpdate('open', { type: 'event', eventType: event.$type })
+        .nextStatus !== 'closed'
+    ) {
+      throw new InvalidRequestError(
+        'allOwned requires an event that closes reports',
+      )
+    }
+  }
+
+  const reportSubjects = input.body.reportAction?.allOwned
+    ? undefined
+    : input.body.reportAction?.subjects?.map((target) =>
+        subjectFromInput(target),
+      )
+  const reportSubjectTypes = input.body.reportAction?.allOwned
+    ? undefined
+    : input.body.reportAction?.subjectTypes
+  if (reportSubjects?.some((target) => target.did !== subject.did)) {
+    throw new InvalidRequestError(
+      'report subjects must belong to the actioned account',
+    )
+  }
+  const subjectInfo = subject.info()
+  const expandsReports = reportSubjects?.some((target) => {
+    const targetInfo = target.info()
+    return (
+      targetInfo.subjectType !== subjectInfo.subjectType ||
+      targetInfo.subjectUri !== subjectInfo.subjectUri ||
+      targetInfo.subjectMessageId !== subjectInfo.subjectMessageId ||
+      targetInfo.subjectConvoId !== subjectInfo.subjectConvoId
+    )
+  })
+  const expandsReportTypes = reportSubjectTypes?.some(
+    (type) => !subject.isRepo() || type !== 'account',
+  )
+  if (expandsReports || expandsReportTypes) {
+    if (!subject.isRepo()) {
+      throw new InvalidRequestError(
+        'additional report subjects require an account event',
+      )
+    }
+    if (
+      handleReportUpdate('open', { type: 'event', eventType: event.$type })
+        .nextStatus !== 'closed'
+    ) {
+      throw new InvalidRequestError(
+        'additional report subjects require an event that closes reports',
+      )
+    }
+  }
+
+  if (
+    tools.ozone.moderation.defs.ageAssuranceEvent.$isTypeOf(event) &&
+    !subject.isRepo()
+  ) {
     throw new InvalidRequestError('Invalid subject type')
   }
 
-  if (isAgeAssuranceOverrideEvent(event)) {
+  if (tools.ozone.moderation.defs.ageAssuranceOverrideEvent.$isTypeOf(event)) {
     if (!subject.isRepo()) {
       throw new InvalidRequestError('Invalid subject type')
     }
@@ -77,7 +144,7 @@ const handleModerationEvent = async ({
     }
   }
 
-  if (isAgeAssurancePurgeEvent(event)) {
+  if (tools.ozone.moderation.defs.ageAssurancePurgeEvent.$isTypeOf(event)) {
     if (!subject.isRepo()) {
       throw new InvalidRequestError('Invalid subject type')
     }
@@ -88,7 +155,9 @@ const handleModerationEvent = async ({
     }
   }
 
-  if (isRevokeAccountCredentialsEvent(event)) {
+  if (
+    tools.ozone.moderation.defs.revokeAccountCredentialsEvent.$isTypeOf(event)
+  ) {
     if (!subject.isRepo()) {
       throw new InvalidRequestError('Invalid subject type')
     }
@@ -99,13 +168,14 @@ const handleModerationEvent = async ({
       )
     }
 
-    if (!ctx.pdsAgent) {
+    if (!ctx.pdsClient) {
       throw new InvalidRequestError('PDS not configured')
     }
 
-    await ctx.pdsAgent.com.atproto.temp.revokeAccountCredentials(
+    await ctx.pdsClient.call(
+      com.atproto.temp.revokeAccountCredentials,
       { account: subject.did },
-      await ctx.pdsAuth(ids.ComAtprotoTempRevokeAccountCredentials),
+      await ctx.pdsAuth(com.atproto.temp.revokeAccountCredentials.$lxm),
     )
   }
 
@@ -120,7 +190,7 @@ const handleModerationEvent = async ({
     // Non admins should not be able to take down feed generators
     if (
       !access.isAdmin &&
-      subject.recordPath?.includes('app.bsky.feed.generator/')
+      subject.recordPath?.includes(`/${app.bsky.feed.generator.$type}/`)
     ) {
       throw new AuthRequiredError(
         'Must be a full admin to take this type of action on feed generators',
@@ -177,7 +247,10 @@ const handleModerationEvent = async ({
     }
   }
 
-  if (isModEventEmail(event) && event.content) {
+  if (
+    tools.ozone.moderation.defs.modEventEmail.$isTypeOf(event) &&
+    event.content
+  ) {
     // sending email prior to logging the event to avoid a long transaction below
     if (!subject.isRepo()) {
       throw new InvalidRequestError('Email can only be sent to a repo subject')
@@ -199,7 +272,10 @@ const handleModerationEvent = async ({
     }
   }
 
-  if (isModEventDivert(event) && subject.isRecord()) {
+  if (
+    tools.ozone.moderation.defs.modEventDivert.$isTypeOf(event) &&
+    subject.isRecord()
+  ) {
     if (!ctx.blobDiverter) {
       throw new InvalidRequestError(
         'BlobDiverter not configured for this service',
@@ -209,18 +285,24 @@ const handleModerationEvent = async ({
   }
 
   if (
-    (isModEventMuteReporter(event) || isModEventUnmuteReporter(event)) &&
+    (tools.ozone.moderation.defs.modEventMuteReporter.$isTypeOf(event) ||
+      tools.ozone.moderation.defs.modEventUnmuteReporter.$isTypeOf(event)) &&
     !subject.isRepo()
   ) {
     throw new InvalidRequestError('Subject must be a repo when muting reporter')
   }
 
-  if (isModEventTag(event)) {
+  if (tools.ozone.moderation.defs.modEventTag.$isTypeOf(event)) {
     await assertTagAuth(settingService, ctx.cfg.service.did, event, auth)
   }
 
-  if (isModEventReport(event)) {
-    await ctx.moderationServiceProfile().validateReasonType(event.reportType)
+  if (tools.ozone.moderation.defs.modEventReport.$isTypeOf(event)) {
+    await ctx
+      .moderationServiceProfile()
+      .validateReasonType(
+        event.reportType,
+        tools.ozone.moderation.emitEvent.$lxm,
+      )
   }
 
   const moderationEvent = await db.transaction(async (dbTxn) => {
@@ -248,13 +330,18 @@ const handleModerationEvent = async ({
       if (
         !reportAction.ids?.length &&
         !reportAction.types?.length &&
-        !reportAction.all
+        !reportAction.all &&
+        !reportAction.allOwned
       ) {
         throw new InvalidRequestError(
-          'reportAction must specify ids, types, or all',
+          'reportAction must specify ids, types, all, or allOwned',
         )
       }
     }
+
+    const metadata = input.body.reportAction
+      ? getEventActivityMetadata(input.body.modTool)
+      : undefined
 
     const result = await moderationTxn.logEvent({
       event,
@@ -266,13 +353,25 @@ const handleModerationEvent = async ({
 
     // Update reports if reportAction was provided
     if (input.body.reportAction) {
-      const subjectUri = subject.isRecord() ? subject.uri : null
+      const subjectUri = subject.isRecord()
+        ? subject.uri
+        : subject.isMessage()
+          ? `at://${subject.did}/${CHAT_MESSAGE_COLLECTION}/${subject.messageId}`
+          : subject.isConvo()
+            ? `at://${subject.did}/${CHAT_CONVO_COLLECTION}/${subject.convoId}`
+            : null
       try {
         await processReportAction({
+          inboxStartAt: ctx.cfg.inbox.startAt,
+          inboxPushEnabled: ctx.cfg.inbox.pushEnabled,
           db: dbTxn,
           reportAction: input.body.reportAction,
+          subjects: reportSubjects,
+          metadata,
           subjectDid: subject.did,
           subjectUri,
+          messageConvoId: subject.isMessage() ? subject.convoId : undefined,
+          subjectType: subject.info().subjectType,
           eventId: result.event.id,
           eventType: event.$type,
           createdBy,
@@ -293,9 +392,11 @@ const handleModerationEvent = async ({
       moderationTxn,
     )
 
-    const initialTags = isModEventReport(event)
-      ? [getTagForReport(event.reportType)]
-      : undefined
+    const initialTags =
+      !ctx.cfg.service.reportTagsDisabled &&
+      tools.ozone.moderation.defs.modEventReport.$isTypeOf(event)
+        ? [getTagForReport(event.reportType)]
+        : undefined
     await tagService.evaluateForSubject(initialTags)
 
     if (subject.isRepo()) {
@@ -336,6 +437,24 @@ const handleModerationEvent = async ({
       (isTakedownEvent || isAcknowledgeEvent) &&
       result.event.meta?.acknowledgeAccountSubjects
     ) {
+      if (subject.isRepo()) {
+        await processReportAction({
+          db: dbTxn,
+          inboxStartAt: ctx.cfg.inbox.startAt,
+          inboxPushEnabled: ctx.cfg.inbox.pushEnabled,
+          subjectDid: subject.did,
+          subjectUri: null,
+          subjectType: com.atproto.admin.defs.repoRef.$type,
+          eventId: result.event.id,
+          eventType: event.$type,
+          createdBy,
+          reportAction: {
+            allOwned: true,
+            isAutomated: input.body.reportAction?.isAutomated,
+          },
+          metadata: getEventActivityMetadata(input.body.modTool),
+        })
+      }
       await moderationTxn.resolveSubjectsForAccount(
         subject.did,
         createdBy,
@@ -366,7 +485,7 @@ const handleModerationEvent = async ({
 }
 
 export default function (server: Server, ctx: AppContext) {
-  server.tools.ozone.moderation.emitEvent({
+  server.add(tools.ozone.moderation.emitEvent, {
     auth: ctx.authVerifier.modOrAdminToken,
     handler: async ({ input, auth }) => {
       try {
@@ -377,7 +496,9 @@ export default function (server: Server, ctx: AppContext) {
         })
 
         // On divert events, we need to automatically take down the blobs
-        if (isModEventDivert(input.body.event)) {
+        if (
+          tools.ozone.moderation.defs.modEventDivert.$isTypeOf(input.body.event)
+        ) {
           await handleModerationEvent({
             auth,
             ctx,
@@ -385,12 +506,11 @@ export default function (server: Server, ctx: AppContext) {
               ...input,
               body: {
                 ...input.body,
-                event: {
+                event: tools.ozone.moderation.defs.modEventTakedown.$build({
                   ...input.body.event,
-                  $type: 'tools.ozone.moderation.defs#modEventTakedown',
                   comment:
                     '[DIVERT_SIDE_EFFECT]: Automatically taking down after divert event',
-                },
+                }),
                 modTool: input.body.modTool,
               },
             },
@@ -414,8 +534,8 @@ export default function (server: Server, ctx: AppContext) {
 
 const assertTagAuth = async (
   settingService: SettingService,
-  serviceDid: string,
-  event: ModEventTag,
+  serviceDid: DidString,
+  event: tools.ozone.moderation.defs.ModEventTag,
   auth: ModeratorOutput | AdminTokenOutput,
 ) => {
   // admins can add/remove any tag
@@ -444,14 +564,14 @@ const assertTagAuth = async (
         // admins can already do everything so we only check for moderator and triage role config
         if (
           auth.credentials.isModerator &&
-          !configuredRoles.includes('tools.ozone.team.defs#roleModerator')
+          !configuredRoles.includes(tools.ozone.team.defs.RoleModerator)
         ) {
           throw new InvalidRequestError(
             `Can not manage tag ${tag} with moderator role`,
           )
         } else if (
           auth.credentials.isTriage &&
-          !configuredRoles.includes('tools.ozone.team.defs#roleTriage')
+          !configuredRoles.includes(tools.ozone.team.defs.RoleTriage)
         ) {
           throw new InvalidRequestError(
             `Can not manage tag ${tag} with triage role`,

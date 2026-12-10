@@ -1,19 +1,25 @@
 import { Trans } from '@lingui/react/macro'
 import {
-  ReactNode,
+  type ReactNode,
   createContext,
   useContext,
   useEffect,
   useMemo,
   useState,
 } from 'react'
-import { OAuthPromptMode } from '@atproto/oauth-types'
+import type { OAuthPromptMode } from '@atproto/oauth-types'
 import { AuthenticateWelcomeView } from '#/components/authenticate-welcome-view.tsx'
 import { ResetPasswordView } from '#/components/reset-password-view.tsx'
 import { SignInView } from '#/components/sign-in-view.tsx'
 import { SignUpView } from '#/components/sign-up-view.tsx'
 import { useCustomizationData } from '#/contexts/customization.tsx'
-import { Session, useSessionContext } from '#/contexts/session.tsx'
+import { type Session, useSessionContext } from '#/contexts/session.tsx'
+import type { Api } from '#/lib/api'
+import {
+  type AuthStep,
+  readLocationStep,
+  syncLocationStep,
+} from '#/lib/location-step.ts'
 
 enum View {
   Welcome,
@@ -23,10 +29,44 @@ enum View {
   Authenticated,
 }
 
+function viewFromStep(step: AuthStep): View | undefined {
+  switch (step) {
+    case 'welcome':
+      return View.Welcome
+    case 'sign-in':
+      return View.SignIn
+    case 'sign-up':
+      return View.SignUp
+    case 'reset-password':
+    case 'reset-password-confirm':
+      return View.ResetPassword
+    case 'consent':
+      // The consent view is derived from the session state (which
+      // survives refresh through cookies); nothing to restore here.
+      return undefined
+  }
+}
+
+function stepFromView(view: View): AuthStep {
+  switch (view) {
+    case View.Welcome:
+      return 'welcome'
+    case View.SignIn:
+      return 'sign-in'
+    case View.SignUp:
+      return 'sign-up'
+    case View.ResetPassword:
+      return 'reset-password'
+    case View.Authenticated:
+      return 'consent'
+  }
+}
+
 export type AuthenticationContextType = {
   session: Session
   sessions: readonly Session[]
   canSwitchAccounts: boolean
+  api: Api
 }
 
 const AuthenticationContext = createContext<null | AuthenticationContextType>(
@@ -36,6 +76,7 @@ AuthenticationContext.displayName = 'AuthenticationContext'
 
 export type AuthenticationProviderProps = {
   disableRemember?: boolean
+  rememberDefault?: boolean
   promptMode?: OAuthPromptMode
   forcedIdentifier?: string
   onCancel?: () => void
@@ -48,6 +89,7 @@ export type AuthenticationProviderProps = {
  */
 export function AuthenticationProvider({
   disableRemember = false,
+  rememberDefault = false,
   promptMode,
   forcedIdentifier,
   onCancel,
@@ -63,12 +105,8 @@ export function AuthenticationProvider({
   const {
     sessions: currentSessions,
     session: currentSession,
+    api,
     setSession,
-    doValidateNewHandle,
-    doSignUp,
-    doSignIn,
-    doInitiatePasswordReset,
-    doConfirmResetPassword,
   } = useSessionContext()
 
   // If there is a login hint, we constrain the session to the one matching the
@@ -86,19 +124,36 @@ export function AuthenticationProvider({
     } else {
       const matchingSessions = currentSessions.filter(
         ({ account }) =>
-          account.sub === forcedIdentifier ||
-          account.preferred_username === forcedIdentifier,
+          account.did === forcedIdentifier ||
+          account.handle === forcedIdentifier,
       )
-      return [false, matchingSessions[0] ?? null, matchingSessions]
+      // @NOTE There is only one session per did
+      const matchingSession = currentSession
+        ? (matchingSessions.find(
+            ({ account }) => account.did === currentSession.account.did,
+          ) ?? null)
+        : null
+
+      return [false, matchingSession, matchingSessions]
     }
   }, [currentSession, currentSessions, forcedIdentifier])
 
   const homeView =
-    !canSignUp || sessions.length > 0 || !canSwitchAccounts
-      ? View.SignIn
-      : View.Welcome
+    canSwitchAccounts && canSignUp && sessions.length === 0
+      ? View.Welcome
+      : View.SignIn
+
+  // Step restored from the URL fragment (if any), read once at mount.
+  // Allows refreshing the page without being sent back to the initial
+  // view.
+  const [initialStep] = useState(readLocationStep)
 
   const [view, setView] = useState<View>(() => {
+    // A step in the URL means the user was already navigating the flow
+    // before a refresh; restore it in preference to the prompt default.
+    const restoredView = initialStep ? viewFromStep(initialStep) : undefined
+    if (restoredView != null) return restoredView
+
     if (promptMode === 'create' && canSignUp) {
       return View.SignUp
     }
@@ -106,8 +161,31 @@ export function AuthenticationProvider({
     return homeView
   })
 
+  // Whether the reset-password flow is on its "confirm" sub-step. Must be
+  // reset on every path that enters or leaves View.ResetPassword (see
+  // showSignIn and onForgotPassword below), or a stale `true` would make a
+  // later visit start on the confirm step.
+  const [resetPasswordConfirm, setResetPasswordConfirm] = useState(
+    initialStep === 'reset-password-confirm',
+  )
+
+  // Reflect the current step in the URL fragment so that refreshing the
+  // page restores the user to the same place. replaceState is used so
+  // that view changes never create browser history entries.
+  useEffect(() => {
+    syncLocationStep(
+      view === View.ResetPassword && resetPasswordConfirm
+        ? 'reset-password-confirm'
+        : stepFromView(view),
+    )
+  }, [view, resetPasswordConfirm])
+
   const showHome = () => setView(homeView)
-  const showSignIn = () => setView(View.SignIn)
+  const showSignIn = () => {
+    // Leaving the reset-password flow (its onBack): drop its sub-step.
+    setResetPasswordConfirm(false)
+    setView(View.SignIn)
+  }
   const showSignUpIfAllowed = canSignUp ? () => setView(View.SignUp) : undefined
 
   // Fool-proofing
@@ -126,8 +204,8 @@ export function AuthenticationProvider({
 
   const value = useMemo<AuthenticationContextType | null>(() => {
     if (!session || session.loginRequired) return null
-    return { session, sessions, canSwitchAccounts }
-  }, [session, sessions, canSwitchAccounts])
+    return { session, sessions, canSwitchAccounts, api }
+  }, [session, sessions, canSwitchAccounts, api])
 
   if (!value) {
     if (view === View.Welcome) {
@@ -143,9 +221,15 @@ export function AuthenticationProvider({
     if (view === View.SignUp) {
       return (
         <SignUpView
-          onValidateNewHandle={doValidateNewHandle}
+          onValidateNewHandle={async (data) => {
+            await api.validateHandleAvailability(data)
+          }}
           onBack={showHome}
-          onDone={doSignUp}
+          onDone={async (data) => {
+            await api.signUp(data)
+            showHome()
+          }}
+          rememberDefault={rememberDefault}
         />
       )
     }
@@ -153,9 +237,16 @@ export function AuthenticationProvider({
     if (view === View.ResetPassword) {
       return (
         <ResetPasswordView
-          emailDefault={resetPasswordHint}
-          onResetPasswordRequest={doInitiatePasswordReset}
-          onResetPasswordConfirm={doConfirmResetPassword}
+          hint={resetPasswordHint}
+          domains={availableUserDomains}
+          initialView={resetPasswordConfirm ? 'confirm' : 'request'}
+          onViewChange={(v) => setResetPasswordConfirm(v === 'confirm')}
+          onResetPasswordRequest={async (data) => {
+            await api.initiatePasswordReset(data)
+          }}
+          onResetPasswordConfirm={async (data) => {
+            await api.confirmResetPassword(data)
+          }}
           onBack={showSignIn}
         />
       )
@@ -164,17 +255,21 @@ export function AuthenticationProvider({
     return (
       <SignInView
         disableRemember={disableRemember}
+        rememberDefault={rememberDefault}
         forcedIdentifier={forcedIdentifier}
         sessions={sessions}
         session={session}
         setSession={setSession}
-        onSignIn={doSignIn}
+        onSignIn={async (data) => {
+          await api.signIn(data)
+        }}
         onSignUp={showSignUpIfAllowed}
         onBack={homeView === View.SignIn ? onCancel : showHome}
         backLabel={homeView === View.SignIn ? <Trans>Cancel</Trans> : undefined}
-        onForgotPassword={(email) => {
+        onForgotPassword={(hint) => {
+          setResetPasswordConfirm(false)
           setView(View.ResetPassword)
-          setResetPasswordHint(email)
+          setResetPasswordHint(hint)
         }}
       />
     )
@@ -193,4 +288,24 @@ export function useAuthenticationContext() {
 
 export function useAuthenticatedSession() {
   return useAuthenticationContext().session
+}
+
+/**
+ * Supplies the authenticated-session context directly, without the
+ * {@link AuthenticationProvider} view-machine.
+ *
+ * The account manager gates authentication through the router (a route guard
+ * redirects to the sign-in route when no usable session is selected), so by the
+ * time this renders a concrete session is already known. The consent entry, by
+ * contrast, is a linear wizard with no router and keeps using
+ * {@link AuthenticationProvider}.
+ */
+export function ProvideAuthenticatedSession({
+  value,
+  children,
+}: {
+  value: AuthenticationContextType
+  children: ReactNode
+}) {
+  return <AuthenticationContext value={value}>{children}</AuthenticationContext>
 }

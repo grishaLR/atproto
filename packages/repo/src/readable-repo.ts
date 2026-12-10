@@ -1,11 +1,10 @@
-import { Cid, LexMap } from '@atproto/lex-data'
-import { MissingBlocksError } from './error'
-import log from './logger'
-import { MST } from './mst'
-import * as parse from './parse'
-import { ReadableBlockstore } from './storage'
-import { Commit, RepoContents, def } from './types'
-import * as util from './util'
+import type { Cid, LexMap } from '@atproto/lex-data'
+import { MissingBlocksError } from './error.js'
+import { MST } from './mst/index.js'
+import * as parse from './parse.js'
+import type { ReadableBlockstore } from './storage/index.js'
+import { type Commit, type RepoContents, def } from './types.js'
+import * as util from './util.js'
 
 type Params = {
   storage: ReadableBlockstore
@@ -30,7 +29,6 @@ export class ReadableRepo {
   static async load(storage: ReadableBlockstore, commitCid: Cid) {
     const commit = await storage.readObj(commitCid, def.versionedCommit)
     const data = await MST.load(storage, commit.data)
-    log.info({ did: commit.did }, 'loaded repo for')
     return new ReadableRepo({
       storage,
       data,

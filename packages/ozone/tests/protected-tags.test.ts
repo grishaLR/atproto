@@ -1,44 +1,23 @@
-import {
-  ModeratorClient,
-  SeedClient,
-  TestNetwork,
-  basicSeed,
-} from '@atproto/dev-env'
-import {
-  ROLEADMIN,
-  ROLEMODERATOR,
-} from '../dist/lexicon/types/tools/ozone/team/defs'
-import { ProtectedTagSettingKey } from '../src/setting/constants'
+import { describe, expect } from 'vitest'
+import { ToolsOzoneTeamDefs } from '@atproto/api'
+import { ProtectedTagSettingKey } from '../src/setting/constants.js'
+import { usersTest } from './_fixtures.js'
+
+const it = usersTest
 
 describe('protected-tags', () => {
-  let network: TestNetwork
-  let sc: SeedClient
-  let modClient: ModeratorClient
   const basicSetting = {
     key: ProtectedTagSettingKey,
     scope: 'instance',
   }
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'ozone_protected_tags',
-    })
-    sc = network.getSeedClient()
-    modClient = network.ozone.getModClient()
-    await basicSeed(sc)
-    await network.processAll()
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
   describe('Settings management', () => {
-    it('validates settings', async () => {
+    it('validates settings', async ({ network }) => {
+      const modClient = network.ozone.getModClient()
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEMODERATOR,
+          managerRole: ToolsOzoneTeamDefs.ROLEMODERATOR,
           value: {
             vip: {},
           },
@@ -49,59 +28,64 @@ describe('protected-tags', () => {
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           // @ts-expect-error testing invalid value here
           value: ['test'],
         }),
-      ).rejects.toThrow('Invalid configuration')
+      ).rejects.toThrow('Expected object value type')
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           value: { vip: 'test' },
         }),
       ).rejects.toThrow('Invalid configuration')
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           value: { vip: { weirdValue: 1 } },
         }),
       ).rejects.toThrow(/Must define who a list of moderators or a role/gi)
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           value: { vip: { roles: 'test' } },
         }),
       ).rejects.toThrow(/Roles must be an array of moderator/gi)
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           value: { vip: { roles: 'test' } },
         }),
       ).rejects.toThrow(/Roles must be an array of moderator/gi)
       await expect(
         modClient.upsertSettingOption({
           ...basicSetting,
-          managerRole: ROLEADMIN,
+          managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
           value: { vip: { moderators: 1 } },
         }),
       ).rejects.toThrow(/Moderators must be an array of moderator/gi)
     })
   })
   describe('Protected subject via tags', () => {
-    afterEach(async () => {
+    it.afterEach(async ({ network }) => {
+      const modClient = network.ozone.getModClient()
       await modClient.removeSettingOptions({
         keys: [ProtectedTagSettingKey],
         scope: 'instance',
       })
     })
-    it('only allows configured roles to add/remove protected tags', async () => {
+    it('only allows configured roles to add/remove protected tags', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       await modClient.upsertSettingOption({
         ...basicSetting,
-        managerRole: ROLEADMIN,
+        managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
         value: { vip: { roles: ['tools.ozone.team.defs#roleAdmin'] } },
       })
 
@@ -163,10 +147,14 @@ describe('protected-tags', () => {
 
       expect(removeTag.id).toBeTruthy()
     })
-    it('only allows configured moderators to add/remove protected tags', async () => {
+    it('only allows configured moderators to add/remove protected tags', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       await modClient.upsertSettingOption({
         ...basicSetting,
-        managerRole: ROLEADMIN,
+        managerRole: ToolsOzoneTeamDefs.ROLEADMIN,
         value: { vip: { moderators: [network.ozone.adminAccnt.did] } },
       })
 

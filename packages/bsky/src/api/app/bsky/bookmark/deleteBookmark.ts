@@ -1,12 +1,12 @@
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
-import { Namespaces } from '../../../../stash'
-import { validateUri } from './util'
+import { Namespaces } from '../../../../stash.js'
+import { validateUri } from './util.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.bookmark.deleteBookmark, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardWriteService(),
     handler: async ({ input, auth }) => {
       const actorDid = auth.credentials.iss
       const { uri } = input.body

@@ -1,17 +1,17 @@
-import { Cid, LexMap, parseCid } from '@atproto/lex-data'
+import { type Cid, type LexMap, parseCid } from '@atproto/lex-data'
+import type { DidString, NsidString } from '@atproto/lex-schema'
 import { CidSet, cborToLexRecord, formatDataKey } from '@atproto/repo'
 import {
   AtUri,
-  AtUriString,
-  DatetimeString,
-  NsidString,
+  type AtUriString,
+  type DatetimeString,
   ensureValidAtUri,
   ensureValidDid,
 } from '@atproto/syntax'
-import { countAll, notSoftDeletedClause } from '../../db/util'
-import { app, com } from '../../lexicons/index.js'
-import { LocalRecords } from '../../read-after-write/types'
-import { ActorDb, Backlink } from '../db'
+import { countAll, notSoftDeletedClause } from '../../db/util.js'
+import { app, type com } from '../../lexicons/index.js'
+import type { LocalRecords } from '../../read-after-write/types.js'
+import type { ActorDb, Backlink } from '../db/index.js'
 
 export type RecordDescript = {
   uri: string
@@ -20,7 +20,10 @@ export type RecordDescript = {
 }
 
 export class RecordReader {
-  constructor(public db: ActorDb) {}
+  constructor(
+    public db: ActorDb,
+    public did: DidString,
+  ) {}
 
   async recordCount(): Promise<number> {
     const res = await this.db.db
@@ -65,7 +68,7 @@ export class RecordReader {
   }
 
   async listRecordsForCollection(opts: {
-    collection: string
+    collection: NsidString
     limit: number
     reverse: boolean
     cursor?: string
@@ -83,31 +86,44 @@ export class RecordReader {
       includeSoftDeleted = false,
     } = opts
 
+    const collectionUri = formatRecordUriKey(this.did, collection, '')
     const { ref } = this.db.db.dynamic
     let builder = this.db.db
       .selectFrom('record')
       .innerJoin('repo_block', 'repo_block.cid', 'record.cid')
-      .where('record.collection', '=', collection)
-      .if(!includeSoftDeleted, (qb) =>
+      // @NOTE The URI primary key orders records by rkey within a collection;
+      // DEL sorts after every valid record-key character.
+      .where('record.uri', '>=', collectionUri)
+      .where('record.uri', '<', `${collectionUri}\x7f`)
+      .$if(!includeSoftDeleted, (qb) =>
         qb.where(notSoftDeletedClause(ref('record'))),
       )
-      .orderBy('record.rkey', reverse ? 'asc' : 'desc')
+      .orderBy('record.uri', reverse ? 'asc' : 'desc')
       .limit(limit)
       .selectAll()
 
-    // prioritize cursor but fall back to soon-to-be-depcreated rkey start/end
+    // prioritize cursor but fall back to soon-to-be-deprecated rkey start/end
     if (cursor !== undefined) {
+      const cursorUri = formatRecordUriKey(this.did, collection, cursor)
       if (reverse) {
-        builder = builder.where('record.rkey', '>', cursor)
+        builder = builder.where('record.uri', '>', cursorUri)
       } else {
-        builder = builder.where('record.rkey', '<', cursor)
+        builder = builder.where('record.uri', '<', cursorUri)
       }
     } else {
       if (rkeyStart !== undefined) {
-        builder = builder.where('record.rkey', '>', rkeyStart)
+        builder = builder.where(
+          'record.uri',
+          '>',
+          formatRecordUriKey(this.did, collection, rkeyStart),
+        )
       }
       if (rkeyEnd !== undefined) {
-        builder = builder.where('record.rkey', '<', rkeyEnd)
+        builder = builder.where(
+          'record.uri',
+          '<',
+          formatRecordUriKey(this.did, collection, rkeyEnd),
+        )
       }
     }
     const res = await builder.execute()
@@ -119,7 +135,7 @@ export class RecordReader {
   }
 
   async getRecord(
-    uri: AtUri,
+    uri: AtUri | AtUriString,
     cid: string | null,
     includeSoftDeleted = false,
   ): Promise<{
@@ -135,7 +151,7 @@ export class RecordReader {
       .innerJoin('repo_block', 'repo_block.cid', 'record.cid')
       .where('record.uri', '=', uri.toString())
       .selectAll()
-      .if(!includeSoftDeleted, (qb) =>
+      .$if(!includeSoftDeleted, (qb) =>
         qb.where(notSoftDeletedClause(ref('record'))),
       )
     if (cid) {
@@ -162,7 +178,7 @@ export class RecordReader {
       .selectFrom('record')
       .select('uri')
       .where('record.uri', '=', uri.toString())
-      .if(!includeSoftDeleted, (qb) =>
+      .$if(!includeSoftDeleted, (qb) =>
         qb.where(notSoftDeletedClause(ref('record'))),
       )
     if (cid) {
@@ -215,18 +231,21 @@ export class RecordReader {
   // Ensures that we don't end-up with duplicate likes, reposts, and follows from race conditions.
 
   async getBacklinkConflicts(uri: AtUri, record: LexMap): Promise<AtUri[]> {
-    const results = await Promise.all(
-      getBacklinks(uri, record).map((backlink) =>
-        this.getRecordBacklinks({
-          collection: uri.collection,
-          path: backlink.path,
-          linkTo: backlink.linkTo,
-        }),
-      ),
-    )
-    return results
-      .flat()
-      .map(({ rkey }) => AtUri.make(uri.hostname, uri.collection, rkey))
+    const conflicts: AtUri[] = []
+
+    for (const backlink of getBacklinks(uri, record)) {
+      const backlinks = await this.getRecordBacklinks({
+        collection: uri.collection,
+        path: backlink.path,
+        linkTo: backlink.linkTo,
+      })
+
+      for (const { rkey } of backlinks) {
+        conflicts.push(AtUri.make(uri.hostname, uri.collection, rkey))
+      }
+    }
+
+    return conflicts
   }
 
   async listExistingBlocks(): Promise<CidSet> {
@@ -319,6 +338,16 @@ export class RecordReader {
 
     return result
   }
+}
+
+function formatRecordUriKey(
+  did: DidString,
+  collection: NsidString,
+  rkey: string,
+): string {
+  // @NOTE This intentionally avoids atUri(): range bounds and opaque cursors
+  // are not necessarily valid AT URIs.
+  return `at://${did}/${collection}/${rkey}`
 }
 
 // @NOTE in the future this can be replaced with a more generic routine that pulls backlinks based on lex docs.

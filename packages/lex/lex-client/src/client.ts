@@ -1,80 +1,131 @@
-import { LexMap, LexValue, TypedLexMap } from '@atproto/lex-data'
+import type { LexMap, LexValue, TypedLexMap } from '@atproto/lex-data'
 import {
-  AtIdentifierString,
-  CidString,
-  DidString,
-  Infer,
-  InferMethodInputBody,
-  InferMethodOutputBody,
-  InferRecordKey,
-  LexiconRecordKey,
-  Main,
-  NsidString,
-  Params,
-  Procedure,
-  Query,
-  RecordSchema,
-  Restricted,
-  getMain,
-} from '@atproto/lex-schema'
-import { Agent, AgentOptions, buildAgent } from './agent.js'
-import { XrpcFailure } from './errors.js'
-import { com } from './lexicons/index.js'
-import {
-  XrpcResponse,
-  XrpcResponseBody,
-  XrpcResponseOptions,
-} from './response.js'
-import { BinaryBodyInit, Service } from './types.js'
-import {
-  XrpcRequestHeadersOptions,
-  applyDefaults,
-  buildXrpcRequestHeaders,
-} from './util.js'
-import {
-  XrpcOptions,
-  XrpcRequestParams,
-  XrpcRequestProcessingOptions,
+  type AccountAgent,
+  type Agent,
+  type AgentOptions,
+  type BinaryBodyInit,
+  type IfXrpcStreamable,
+  type RecordKeyOptions,
+  type Service,
+  type XrpcCancellationErrorHandler,
+  type XrpcFailure,
+  type XrpcOptions,
+  type XrpcRequestParams,
+  type XrpcResponse,
+  type XrpcResponseBody,
+  type XrpcStreamResponse,
+  type XrpcStreamResult,
+  buildAgent,
+  isService,
+  mergeHeaders,
+  rkeyFor,
+  rkeyForCreate,
+  throwIfAborted,
   xrpc,
   xrpcSafe,
-} from './xrpc.js'
-
-export type {
-  AtIdentifierString,
-  CidString,
-  DidString,
-  Infer,
-  InferMethodInputBody,
-  InferMethodOutputBody,
-  InferRecordKey,
-  LexMap,
-  LexValue,
-  LexiconRecordKey,
-  Main,
-  NsidString,
-  Params,
+  xrpcStream,
+  xrpcStreamSafe,
+} from '@atproto/lex-rpc'
+import {
+  type AtIdentifierString,
+  type AtUriString,
+  type CidString,
+  type DidString,
+  type Infer,
+  type InferMethodInputBody,
+  type InferMethodOutputBody,
+  type LexValidationError,
+  type Main,
+  type NsidString,
+  type Params,
   Procedure,
   Query,
-  RecordSchema,
-  Restricted,
-  TypedLexMap,
-}
+  type RecordSchema,
+  type Restricted,
+  getMain,
+} from '@atproto/lex-schema'
+// @NOTE We could use import { com } from "./lexicons/index.js" here, but some
+// consumers might not know how to properly tree-shake that, so we import only
+// the needed lexicon schemas directly.
+import applyWrites from './lexicons/com/atproto/repo/applyWrites.js'
+import createRecord from './lexicons/com/atproto/repo/createRecord.js'
+import deleteRecord from './lexicons/com/atproto/repo/deleteRecord.js'
+import getRecord from './lexicons/com/atproto/repo/getRecord.js'
+import listRecords, {
+  type Record as ListRecordsRecord,
+} from './lexicons/com/atproto/repo/listRecords.js'
+import putRecord from './lexicons/com/atproto/repo/putRecord.js'
+import uploadBlob from './lexicons/com/atproto/repo/uploadBlob.js'
+import getBlob from './lexicons/com/atproto/sync/getBlob.js'
+import { applyDefaults } from './util.js'
+import {
+  WriteOperationHelper,
+  type WriteOperationsFactory,
+} from './write-operation-builder.js'
 
 /**
  * Configuration options for creating a {@link Client}.
+ *
+ * @property {@link ClientOptions.labelers} - An iterable of labeler DIDs to include in requests. These will be combined with any global app labelers configured via {@link Client.configure}.
+ * @property {@link ClientOptions.service} - An optional service identifier (DID or URL) for routing requests with service proxying.
+ * @property {@link ClientOptions.headers} - Custom headers to include in all requests made by this client instance.
+ * @property {@link ClientOptions.validateRequest} - If true, validates request bodies against their lexicon schemas before sending. Defaults to false for performance.
+ * @property {@link ClientOptions.redirect} - The redirect mode of requests made by this client instance. Defaults to `"follow"`.
+ * @property {@link ClientOptions.validateResponse} - If false, skips validation of response bodies against their lexicon schemas. Defaults to true to catch errors, but can be disabled for performance if you trust the server responses. Note that defaults will not be applied if validation is disabled, which can cause typing inconsistencies, so use with caution.
+ * @property {@link ClientOptions.strictResponseProcessing} - If false, relaxes certain validation rules during response processing (e.g., allowing floats, deeper nesting, etc.). Defaults to true for strict compliance with {@link https://atproto.com/specs/data-model lexicon data model}, but can be disabled to handle non-compliant responses.
+ * @property {@link ClientOptions.onCancellationError} - How discarded response bodies get cancelled. Defaults to `"propagate"` (awaited, failures thrown). Fetch handlers that may return responses with pending clones must use `"log"` (not awaited, failures logged) or a function, to avoid dead locks.
+ *
+ * @see {@link XrpcRequestHeadersOptions}
+ * @see {@link XrpcRequestProcessingOptions}
+ * @see {@link XrpcResponseOptions}
  *
  * @example
  * ```typescript
  * const options: ClientOptions = {
  *   labelers: ['did:plc:labeler1'],
  *   service: 'did:web:api.bsky.app#bsky_appview',
- *   headers: { 'X-Custom-Header': 'value' }
+ *   headers: { 'X-Custom-Header': 'value' },
+ *   validateRequest: false,
+ *   validateResponse: true,
+ *   strictResponseProcessing: false,
  * }
  * ```
  */
-export type ClientOptions = XrpcRequestHeadersOptions &
-  Pick<XrpcRequestProcessingOptions, 'validateRequest'> &
-  XrpcResponseOptions
+export type ClientOptions = {
+  /** @see {@link XrpcRequestHeadersOptions.headers} */
+  headers?: HeadersInit
+
+  /** @see {@link XrpcRequestProcessingOptions.validateRequest} */
+  validateRequest?: boolean
+
+  /** @see {@link XrpcRequestProcessingOptions.redirect} */
+  redirect?: RequestRedirect
+
+  /** @see {@link XrpcResponseOptions.validateResponse} */
+  validateResponse?: boolean
+
+  /** @see {@link XrpcResponseOptions.strictResponseProcessing} */
+  strictResponseProcessing?: boolean
+
+  /** @see {@link XrpcResponseOptions.onCancellationError} */
+  onCancellationError?: XrpcCancellationErrorHandler
+
+  /** @see {@link XrpcRequestHeadersOptions.labelers} */
+  labelers?: null | Iterable<DidString>
+
+  /** @see {@link XrpcRequestHeadersOptions.appLabelers} */
+  appLabelers?: null | Iterable<DidString>
+
+  /** @see {@link XrpcRequestHeadersOptions.service} */
+  service?: null | Service
+}
+
+// @NOTE When several overloads apply, TypeScript first selects them with the
+// (stricter) subtype relation, which a value only passes against this type if
+// it has the (never present) property. Overloads accepting it are thus only
+// selected with the assignability relation, i.e. after every other overload.
+declare const subtypePassGuard: unique symbol
+type SubtypePassGuard = { readonly [subtypePassGuard]?: never }
 
 export type ActionOptions = {
   /** AbortSignal to cancel the request. */
@@ -124,14 +175,21 @@ export type InferActionOutput<A extends Action> =
  * @see {@link Client.createRecord}
  */
 export type CreateRecordOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.createRecord.main>,
+  XrpcOptions<typeof createRecord>,
   'body'
 > & {
   /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
   repo?: AtIdentifierString
   /** Compare-and-swap on the repo commit. If specified, must match current commit. */
   swapCommit?: string
-  /** Whether to validate the record against its lexicon schema. */
+  /**
+   * Whether the PDS should validate the record against its lexicon schema.
+   * When `true`, the PDS is asked to explicitly validate the record. When
+   * `false`, the PDS is asked to explicitly skip validation. When `undefined`
+   * (default), the PDS decides -- typically validating only collections whose
+   * schemas it knows. This is server-side validation; for client-side
+   * validation before sending, use {@link XrpcRequestProcessingOptions.validateRequest}.
+   */
   validate?: boolean
 }
 
@@ -141,7 +199,7 @@ export type CreateRecordOptions = Omit<
  * @see {@link Client.deleteRecord}
  */
 export type DeleteRecordOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.deleteRecord.main>,
+  XrpcOptions<typeof deleteRecord>,
   'body'
 > & {
   /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
@@ -157,10 +215,7 @@ export type DeleteRecordOptions = Omit<
  *
  * @see {@link Client.getRecord}
  */
-export type GetRecordOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.getRecord.main>,
-  'params'
-> & {
+export type GetRecordOptions = Omit<XrpcOptions<typeof getRecord>, 'params'> & {
   /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
   repo?: AtIdentifierString
 }
@@ -170,17 +225,21 @@ export type GetRecordOptions = Omit<
  *
  * @see {@link Client.putRecord}
  */
-export type PutRecordOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.putRecord.main>,
-  'body'
-> & {
+export type PutRecordOptions = Omit<XrpcOptions<typeof putRecord>, 'body'> & {
   /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
   repo?: AtIdentifierString
   /** Compare-and-swap on the repo commit. If specified, must match current commit. */
   swapCommit?: string
   /** Compare-and-swap on the record CID. If specified, must match current record. */
   swapRecord?: string
-  /** Whether to validate the record against its lexicon schema. */
+  /**
+   * Whether the PDS should validate the record against its lexicon schema.
+   * When `true`, the PDS is asked to explicitly validate the record. When
+   * `false`, the PDS is asked to explicitly skip validation. When `undefined`
+   * (default), the PDS decides — typically validating only collections whose
+   * schemas it knows. This is server-side validation; for client-side
+   * validation before sending, use {@link XrpcRequestProcessingOptions.validateRequest}.
+   */
   validate?: boolean
 }
 
@@ -190,7 +249,7 @@ export type PutRecordOptions = Omit<
  * @see {@link Client.listRecords}
  */
 export type ListRecordsOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.listRecords.main>,
+  XrpcOptions<typeof listRecords>,
   'params'
 > & {
   /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
@@ -203,26 +262,37 @@ export type ListRecordsOptions = Omit<
   reverse?: boolean
 }
 
-export type UploadBlobOptions = Omit<
-  XrpcOptions<typeof com.atproto.repo.uploadBlob.main>,
+/**
+ * Options for applying a batch of writes (create/update/delete) to an AT Protocol repository.
+ *
+ * @see {@link Client.applyWrites}
+ */
+export type ApplyWritesOptions = Omit<
+  XrpcOptions<typeof applyWrites>,
   'body'
->
+> & {
+  /** Repository identifier (DID or handle). Defaults to authenticated user's DID. */
+  repo?: AtIdentifierString
+  /**
+   * Whether the PDS should validate the records against their lexicon schemas.
+   * When `true`, the PDS is asked to explicitly validate every record. When
+   * `false`, the PDS is asked to explicitly skip validation. When `undefined`
+   * (default), the PDS decides — typically validating only collections whose
+   * schemas it knows.
+   */
+  validate?: boolean
+  /** Compare-and-swap on the repo commit. If specified, must match current commit. */
+  swapCommit?: CidString
+}
 
-export type GetBlobOptions = Omit<
-  XrpcOptions<typeof com.atproto.sync.getBlob.main>,
-  'params'
->
+export type UploadBlobOptions = Omit<XrpcOptions<typeof uploadBlob>, 'body'>
 
-export type RecordKeyOptions<
-  T extends RecordSchema,
-  AlsoOptionalWhenRecordKeyIs extends LexiconRecordKey = never,
-> = T['key'] extends `literal:${string}` | AlsoOptionalWhenRecordKeyIs
-  ? { rkey?: InferRecordKey<T> }
-  : { rkey: InferRecordKey<T> }
+export type GetBlobOptions = Omit<XrpcOptions<typeof getBlob>, 'params'>
 
 /**
  * Type-safe options for {@link Client.create}, combining record options with key requirements.
  * @typeParam T - The record schema type
+ * @see {@link CreateRecordOptions}
  */
 export type CreateOptions<T extends RecordSchema> = CreateRecordOptions &
   RecordKeyOptions<T, 'tid' | 'any'>
@@ -232,7 +302,7 @@ export type CreateOptions<T extends RecordSchema> = CreateRecordOptions &
  * Contains the URI and CID of the newly created record.
  */
 export type CreateOutput = InferMethodOutputBody<
-  typeof com.atproto.repo.createRecord.main,
+  typeof createRecord,
   Uint8Array
 >
 
@@ -247,7 +317,7 @@ export type DeleteOptions<T extends RecordSchema> = DeleteRecordOptions &
  * Output type for record deletion operations.
  */
 export type DeleteOutput = InferMethodOutputBody<
-  typeof com.atproto.repo.deleteRecord.main,
+  typeof deleteRecord,
   Uint8Array
 >
 
@@ -264,7 +334,7 @@ export type GetOptions<T extends RecordSchema> = GetRecordOptions &
  * @typeParam T - The record schema type
  */
 export type GetOutput<T extends RecordSchema> = Omit<
-  InferMethodOutputBody<typeof com.atproto.repo.getRecord.main, Uint8Array>,
+  InferMethodOutputBody<typeof getRecord, Uint8Array>,
   'value'
 > & { value: Infer<T> }
 
@@ -279,10 +349,7 @@ export type PutOptions<T extends RecordSchema> = PutRecordOptions &
  * Output type for record put (create/update) operations.
  * Contains the URI and CID of the record.
  */
-export type PutOutput = InferMethodOutputBody<
-  typeof com.atproto.repo.putRecord.main,
-  Uint8Array
->
+export type PutOutput = InferMethodOutputBody<typeof putRecord, Uint8Array>
 
 /**
  * Options for {@link Client.list} operations.
@@ -294,81 +361,104 @@ export type ListOptions = ListRecordsOptions
  * Contains validated records and any invalid records that failed schema validation.
  * @typeParam T - The record schema type
  */
-export type ListOutput<T extends RecordSchema> = InferMethodOutputBody<
-  typeof com.atproto.repo.listRecords.main,
-  Uint8Array
+export type ListOutput<T extends RecordSchema> = Omit<
+  InferMethodOutputBody<typeof listRecords>,
+  'records'
 > & {
   /** Records that successfully validated against the schema. */
-  records: ListRecord<Infer<T>>[]
-  // @NOTE Because the schema uses "type": "unknown" instead of an open union,
-  // we have to use LexMap instead of Unknown$TypedObject here, which is
-  // unfortunate.
-  /** Records that failed schema validation. */
-  invalid: LexMap[]
+  records: ListRecordItem<Infer<T>>[]
 }
 
 /**
- * A record from a list operation with its value typed to the schema.
- * @typeParam Value - The validated record value type
+ * A discriminated union type representing the result of a record listing
+ * operation.
  */
-export type ListRecord<Value extends LexMap> =
-  com.atproto.repo.listRecords.Record & {
-    value: Value
-  }
+export type ListRecordItem<Value extends LexMap> =
+  | {
+      uri: AtUriString
+      cid: CidString
+      valid: true
+      value: Value
+      error?: never
+    }
+  | {
+      uri: AtUriString
+      cid: CidString
+      valid: false
+      value: LexMap
+      error: LexValidationError
+    }
 
 /**
  * The Client class is the primary interface for interacting with AT Protocol
  * services. It provides type-safe methods for XRPC calls, record operations,
  * and blob handling.
  *
- * @example // Basic usage
+ * @example
  * ```typescript
  * import { Client } from '@atproto/lex'
+ * import { app } from '#/lexicons
  *
  * const client = new Client(oauthSession)
  *
- * const response = await client.xrpc(app.bsky.feed.getTimeline.main, {
+ * const response = await client.xrpc(app.bsky.feed.getTimeline, {
  *   params: { limit: 50 }
  * })
  * ```
  */
-export class Client implements Agent {
+export class Client {
   static appLabelers: readonly DidString[] = []
 
   /**
    * Configures the Client (or its sub classes) globally.
    */
-  static configure(opts: { appLabelers?: Iterable<DidString> }) {
+  static configure(opts: { appLabelers?: Iterable<DidString> }): void {
     if (opts.appLabelers) this.appLabelers = [...opts.appLabelers]
   }
 
   /** The underlying agent used for making requests. */
   public readonly agent: Agent
 
-  /** Custom headers included in all requests. */
+  /** Default header values to include in all requests made by this client instance. */
   public readonly headers: Headers
 
-  /** Optional service identifier for routing requests. */
-  public readonly service?: Service
-
-  /** Set of labeler DIDs specific to this client instance. */
-  public readonly labelers: Set<DidString>
-
-  public readonly xrpcDefaults: {
-    readonly validateRequest: boolean
-    readonly validateResponse: boolean
-    readonly strictResponseProcessing: boolean
-  }
+  /** Default {@link XrpcOptions} for this client instance. */
+  public readonly xrpcDefaults: Readonly<{
+    service: Service | null
+    labelers: Set<DidString>
+    appLabelers?: null | Iterable<DidString>
+    validateRequest: boolean
+    redirect: RequestRedirect
+    validateResponse: boolean
+    strictResponseProcessing: boolean
+    onCancellationError: XrpcCancellationErrorHandler
+  }>
 
   constructor(agent: Agent | AgentOptions, options: ClientOptions = {}) {
     this.agent = buildAgent(agent)
-    this.service = options.service
-    this.labelers = new Set(options.labelers)
     this.headers = new Headers(options.headers)
+
+    // @NOTE An "atproto-proxy" header provided through the `headers` option
+    // acts as fallback for the `service` option.
+    const service = this.headers.get('atproto-proxy')?.trim()
+
     this.xrpcDefaults = Object.freeze({
+      service:
+        options.service === undefined && service != null && isService(service)
+          ? service
+          : (options.service ?? null),
+      labelers: new Set(options.labelers),
+      // @NOTE when provided (including `null`), will override the class wide
+      // Client.appLabelers
+      appLabelers:
+        options.appLabelers != null
+          ? new Set(options.appLabelers)
+          : options.appLabelers,
       validateRequest: options.validateRequest ?? false,
+      redirect: options.redirect ?? 'follow',
       validateResponse: options.validateResponse ?? true,
       strictResponseProcessing: options.strictResponseProcessing ?? true,
+      onCancellationError: options.onCancellationError ?? 'propagate',
     })
   }
 
@@ -388,6 +478,14 @@ export class Client implements Agent {
     return this.did
   }
 
+  get service(): Service | null {
+    return this.xrpcDefaults.service
+  }
+
+  get labelers(): Set<DidString> {
+    return this.xrpcDefaults.labelers
+  }
+
   /**
    * Asserts that the client is authenticated.
    * Use as a type guard when you need to ensure authentication.
@@ -401,7 +499,10 @@ export class Client implements Agent {
    * console.log(client.did)
    * ```
    */
-  public assertAuthenticated(): asserts this is { did: DidString } {
+  public assertAuthenticated(): asserts this is {
+    did: DidString
+    agent: AccountAgent
+  } {
     if (!this.did) throw new Error('Client is not authenticated')
   }
 
@@ -409,7 +510,7 @@ export class Client implements Agent {
    * Replaces all labelers with the given set.
    * @param labelers - Iterable of labeler DIDs
    */
-  public setLabelers(labelers: Iterable<DidString> = []) {
+  public setLabelers(labelers: Iterable<DidString> = []): void {
     this.clearLabelers()
     this.addLabelers(labelers)
   }
@@ -418,48 +519,15 @@ export class Client implements Agent {
    * Adds labelers to the current set.
    * @param labelers - Iterable of labeler DIDs to add
    */
-  public addLabelers(labelers: Iterable<DidString>) {
-    for (const labeler of labelers) this.labelers.add(labeler)
+  public addLabelers(labelers: Iterable<DidString>): void {
+    for (const labeler of labelers) this.xrpcDefaults.labelers.add(labeler)
   }
 
   /**
    * Removes all labelers from this client instance.
    */
-  public clearLabelers() {
-    this.labelers.clear()
-  }
-
-  /**
-   * {@link Agent}'s {@link Agent.fetchHandler} implementation, which adds
-   * labelers and service proxying headers. This method allow a {@link Client}
-   * instance to be used directly as an {@link Agent} for another
-   * {@link Client}, enabling composition of headers (labelers, proxying, etc.).
-   *
-   * @param path - The request path
-   * @param init - Request initialization options
-   */
-  public fetchHandler(
-    path: `/${string}`,
-    init: RequestInit,
-  ): Promise<Response> {
-    const headers = buildXrpcRequestHeaders({
-      headers: init.headers,
-      service: this.service,
-      labelers: [
-        ...(this.constructor as typeof Client).appLabelers.map(
-          (l) => `${l};redact` as const,
-        ),
-        ...this.labelers,
-      ],
-    })
-
-    // Incoming headers take precedence
-    for (const [key, value] of this.headers) {
-      if (!headers.has(key)) headers.set(key, value)
-    }
-
-    // @NOTE The agent here could be another Client instance.
-    return this.agent.fetchHandler(path, { ...init, headers })
+  public clearLabelers(): void {
+    this.xrpcDefaults.labelers.clear()
   }
 
   /**
@@ -490,21 +558,22 @@ export class Client implements Agent {
    * ```
    *
    * @see {@link xrpcSafe} for a non-throwing variant
+   * @see {@link xrpcStream} to stream binary payloads instead
    */
-  async xrpc<const M extends Query | Procedure>(
-    ns: NonNullable<unknown> extends XrpcOptions<M>
-      ? Main<M>
+  async xrpc<const TMethod extends Query | Procedure>(
+    ns: NonNullable<unknown> extends XrpcOptions<TMethod>
+      ? Main<TMethod>
       : Restricted<'This XRPC method requires an "options" argument'>,
-  ): Promise<XrpcResponse<M>>
-  async xrpc<const M extends Query | Procedure>(
-    ns: Main<M>,
-    options: XrpcOptions<M>,
-  ): Promise<XrpcResponse<M>>
-  async xrpc<const M extends Query | Procedure>(
-    ns: Main<M>,
-    options: XrpcOptions<M> = {} as XrpcOptions<M>,
-  ): Promise<XrpcResponse<M>> {
-    return xrpc(this, ns, applyDefaults(options, this.xrpcDefaults))
+  ): Promise<XrpcResponse<TMethod>>
+  async xrpc<const TMethod extends Query | Procedure>(
+    ns: Main<TMethod>,
+    options: XrpcOptions<TMethod>,
+  ): Promise<XrpcResponse<TMethod>>
+  async xrpc<const TMethod extends Query | Procedure>(
+    ns: Main<TMethod>,
+    options: XrpcOptions<TMethod> = {} as XrpcOptions<TMethod>,
+  ): Promise<XrpcResponse<TMethod>> {
+    return xrpc(this.agent, ns, this.buildXrpcOptions(options))
   }
 
   /**
@@ -517,7 +586,7 @@ export class Client implements Agent {
    *
    * @example
    * ```typescript
-   * const result = await client.xrpcSafe(app.bsky.actor.getProfile.main, {
+   * const result = await client.xrpcSafe(app.bsky.actor.getProfile, {
    *   params: { actor: 'alice.bsky.social' }
    * })
    *
@@ -530,20 +599,125 @@ export class Client implements Agent {
    *
    * @see {@link xrpc} for a throwing variant
    */
-  async xrpcSafe<const M extends Query | Procedure>(
-    ns: NonNullable<unknown> extends XrpcOptions<M>
-      ? Main<M>
+  async xrpcSafe<const TMethod extends Query | Procedure>(
+    ns: NonNullable<unknown> extends XrpcOptions<TMethod>
+      ? Main<TMethod>
       : Restricted<'This XRPC method requires an "options" argument'>,
-  ): Promise<XrpcResponse<M> | XrpcFailure<M>>
-  async xrpcSafe<const M extends Query | Procedure>(
-    ns: Main<M>,
-    options: XrpcOptions<M>,
-  ): Promise<XrpcResponse<M> | XrpcFailure<M>>
-  async xrpcSafe<const M extends Query | Procedure>(
-    ns: Main<M>,
-    options: XrpcOptions<M> = {} as XrpcOptions<M>,
-  ): Promise<XrpcResponse<M> | XrpcFailure<M>> {
-    return xrpcSafe(this, ns, applyDefaults(options, this.xrpcDefaults))
+  ): Promise<XrpcResponse<TMethod> | XrpcFailure<TMethod>>
+  async xrpcSafe<const TMethod extends Query | Procedure>(
+    ns: Main<TMethod>,
+    options: XrpcOptions<TMethod>,
+  ): Promise<XrpcResponse<TMethod> | XrpcFailure<TMethod>>
+  async xrpcSafe<const TMethod extends Query | Procedure>(
+    ns: Main<TMethod>,
+    options: XrpcOptions<TMethod> = {} as XrpcOptions<TMethod>,
+  ): Promise<XrpcResponse<TMethod> | XrpcFailure<TMethod>> {
+    return xrpcSafe(this.agent, ns, this.buildXrpcOptions(options))
+  }
+
+  /**
+   * Makes an XRPC request, returning binary (non JSON) payloads unread, as a
+   * {@link ReadableStream}. Throws on failure.
+   *
+   * The caller owns the stream, and must either consume it or cancel it
+   * ({@link XrpcStreamResponse.cancel}, or by disposing of the response).
+   * Only accepts methods declaring a binary output (a non-JSON encoding,
+   * without schema) or no output encoding at all.
+   *
+   * @example
+   * ```typescript
+   * await using response = await client.xrpcStream(com.atproto.sync.getRepo, {
+   *   params: { did },
+   * })
+   *
+   * for await (const chunk of response.body) {
+   *   // ...
+   * }
+   * ```
+   *
+   * @see {@link xrpc} for the buffered variant
+   * @see {@link xrpcStreamSafe} for a non-throwing variant
+   */
+  async xrpcStream<const TMethod extends Query | Procedure>(
+    ns: NonNullable<unknown> extends XrpcOptions<TMethod>
+      ? IfXrpcStreamable<TMethod, Main<TMethod>>
+      : Restricted<'This XRPC method requires an "options" argument'>,
+  ): Promise<XrpcStreamResponse<TMethod>>
+  async xrpcStream<const TMethod extends Query | Procedure>(
+    ns: IfXrpcStreamable<TMethod, Main<TMethod>>,
+    options: XrpcOptions<TMethod>,
+  ): Promise<XrpcStreamResponse<TMethod>>
+  async xrpcStream<const TMethod extends Query | Procedure>(
+    ns: IfXrpcStreamable<TMethod, Main<TMethod>>,
+    options: XrpcOptions<TMethod> = {} as XrpcOptions<TMethod>,
+  ): Promise<XrpcStreamResponse<TMethod>> {
+    return xrpcStream(this.agent, ns, this.buildXrpcOptions(options))
+  }
+
+  /**
+   * Same as {@link xrpcStream}, but returns failures instead of throwing them.
+   *
+   * @returns Either a successful {@link XrpcStreamResponse} or an
+   * {@link XrpcFailure}, both of which are disposable.
+   *
+   * @example
+   * ```typescript
+   * await using result = await client.xrpcStreamSafe(com.atproto.sync.getRepo, {
+   *   params: { did },
+   * })
+   *
+   * if (result.success) {
+   *   for await (const chunk of result.body) {
+   *     // ...
+   *   }
+   * }
+   * ```
+   */
+  async xrpcStreamSafe<const TMethod extends Query | Procedure>(
+    ns: NonNullable<unknown> extends XrpcOptions<TMethod>
+      ? IfXrpcStreamable<TMethod, Main<TMethod>>
+      : Restricted<'This XRPC method requires an "options" argument'>,
+  ): Promise<XrpcStreamResult<TMethod>>
+  async xrpcStreamSafe<const TMethod extends Query | Procedure>(
+    ns: IfXrpcStreamable<TMethod, Main<TMethod>>,
+    options: XrpcOptions<TMethod>,
+  ): Promise<XrpcStreamResult<TMethod>>
+  async xrpcStreamSafe<const TMethod extends Query | Procedure>(
+    ns: IfXrpcStreamable<TMethod, Main<TMethod>>,
+    options: XrpcOptions<TMethod> = {} as XrpcOptions<TMethod>,
+  ): Promise<XrpcStreamResult<TMethod>> {
+    return xrpcStreamSafe(this.agent, ns, this.buildXrpcOptions(options))
+  }
+
+  protected buildXrpcOptions<TMethod extends Query | Procedure>(
+    options: XrpcOptions<TMethod>,
+  ): XrpcOptions<TMethod> {
+    // Apply the instance-wide defaults for service, labelers, redirect, and
+    // validation options.
+    const combined = applyDefaults(options, this.xrpcDefaults)
+
+    // Dynamically apply the class-wide appLabelers if they are not already set
+    // in the combined options.
+    if (combined.appLabelers === undefined) {
+      combined.appLabelers = (this.constructor as typeof Client).appLabelers
+    }
+
+    // @NOTE Needs custom merging logic for headers as applyDefaults only deals
+    // with plain objects.
+    const { headers } = options
+    combined.headers =
+      typeof headers === 'function'
+        ? async () => mergeHeaders(this.headers, await headers())
+        : mergeHeaders(this.headers, headers)
+
+    // @NOTE Since the combined options here always contain a defined
+    // "service" (even if null), any "atproto-proxy" header in either the
+    // instance-wide or request-specific headers will be overridden by the
+    // "service" value. Note that an "atproto-proxy" header provided through
+    // the constructor's `headers` option is used as fallback for the
+    // constructor's `service` option (see constructor), making the two
+    // equivalent.
+    return combined
   }
 
   /**
@@ -565,14 +739,20 @@ export class Client implements Agent {
    * ```
    *
    * @see {@link create} for a higher-level typed alternative
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
   public async createRecord(
     record: TypedLexMap<NsidString>,
     rkey?: string,
-    options?: CreateRecordOptions,
-  ) {
-    return this.xrpc(com.atproto.repo.createRecord.main, {
+    { service = null, labelers = null, ...options }: CreateRecordOptions = {},
+  ): Promise<XrpcResponse<typeof createRecord>> {
+    return this.xrpc(createRecord, {
       ...options,
+      service,
+      labelers,
       body: {
         repo: options?.repo ?? this.assertDid,
         collection: record.$type,
@@ -592,14 +772,20 @@ export class Client implements Agent {
    * @param options - Delete options including repo, swapCommit, swapRecord
    *
    * @see {@link delete} for a higher-level typed alternative
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
   async deleteRecord(
     collection: NsidString,
     rkey: string,
-    options?: DeleteRecordOptions,
-  ) {
-    return this.xrpc(com.atproto.repo.deleteRecord.main, {
+    { service = null, labelers = null, ...options }: DeleteRecordOptions = {},
+  ): Promise<XrpcResponse<typeof deleteRecord>> {
+    return this.xrpc(deleteRecord, {
       ...options,
+      service,
+      labelers,
       body: {
         repo: options?.repo ?? this.assertDid,
         collection,
@@ -618,14 +804,20 @@ export class Client implements Agent {
    * @param options - Get options including repo
    *
    * @see {@link get} for a higher-level typed alternative
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
   public async getRecord(
     collection: NsidString,
     rkey: string,
-    options?: GetRecordOptions,
-  ) {
-    return this.xrpc(com.atproto.repo.getRecord.main, {
+    { service = null, labelers = null, ...options }: GetRecordOptions = {},
+  ): Promise<XrpcResponse<typeof getRecord>> {
+    return this.xrpc(getRecord, {
       ...options,
+      service,
+      labelers,
       params: {
         repo: options?.repo ?? this.assertDid,
         collection,
@@ -642,14 +834,20 @@ export class Client implements Agent {
    * @param options - Put options including repo, swapCommit, swapRecord, validate
    *
    * @see {@link put} for a higher-level typed alternative
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
   async putRecord(
     record: TypedLexMap<NsidString>,
     rkey: string,
-    options?: PutRecordOptions,
-  ) {
-    return this.xrpc(com.atproto.repo.putRecord.main, {
+    { service = null, labelers = null, ...options }: PutRecordOptions = {},
+  ): Promise<XrpcResponse<typeof putRecord>> {
+    return this.xrpc(putRecord, {
       ...options,
+      service,
+      labelers,
       body: {
         repo: options?.repo ?? this.assertDid,
         collection: record.$type,
@@ -669,16 +867,69 @@ export class Client implements Agent {
    * @param options - List options including repo, limit, cursor, reverse
    *
    * @see {@link list} for a higher-level typed alternative
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
-  async listRecords(nsid: NsidString, options?: ListRecordsOptions) {
-    return this.xrpc(com.atproto.repo.listRecords.main, {
+  async listRecords(
+    nsid: NsidString,
+    { service = null, labelers = null, ...options }: ListRecordsOptions = {},
+  ): Promise<XrpcResponse<typeof listRecords>> {
+    return this.xrpc(listRecords, {
       ...options,
+      service,
+      labelers,
       params: {
         repo: options?.repo ?? this.assertDid,
         collection: nsid,
         cursor: options?.cursor,
         limit: options?.limit,
         reverse: options?.reverse,
+      },
+    })
+  }
+
+  /**
+   * Performs an atomic batch of create, update, and delete operations on records in a repository.
+   *
+   * @param builder - A function that receives an {@link ApplyWritesOperations} instance to build the operations
+   * @param options - ApplyWrites options including repo, validate, swapCommit
+   * @returns The XRPC response from the applyWrites call
+   *
+   * @example
+   * ```typescript
+   * const response = await client.applyWrites((op) => [
+   *   op.create(app.bsky.feed.post, { text: 'Hello!' }),
+   *   op.update(app.bsky.feed.post, { text: 'Updated text' }, { rkey: 'post123' }),
+   *   op.delete(app.bsky.feed.post, 'post456'),
+   *   op.update(app.bsky.actor.profile, { displayName: 'Alice' }),
+   * ], {
+   *   validate: true,
+   * })
+   *
+   * for (const result of response.body.results) {
+   *   console.log(result.uri)
+   * }
+   * ```
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
+   */
+  async applyWrites(
+    factory: WriteOperationsFactory,
+    { service = null, labelers = null, ...options }: ApplyWritesOptions = {},
+  ): Promise<XrpcResponse<typeof applyWrites>> {
+    return this.xrpc(applyWrites, {
+      ...options,
+      service,
+      labelers,
+      body: {
+        repo: options?.repo ?? this.assertDid,
+        writes: WriteOperationHelper.build(factory),
+        validate: options?.validate,
+        swapCommit: options?.swapCommit,
       },
     })
   }
@@ -698,9 +949,16 @@ export class Client implements Agent {
    * })
    * console.log(response.body.blob) // Use this ref in records
    * ```
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
    */
-  async uploadBlob(body: BinaryBodyInit, options?: UploadBlobOptions) {
-    return this.xrpc(com.atproto.repo.uploadBlob.main, { ...options, body })
+  async uploadBlob(
+    body: BinaryBodyInit,
+    { service = null, labelers = null, ...options }: UploadBlobOptions = {},
+  ): Promise<XrpcResponse<typeof uploadBlob>> {
+    return this.xrpc(uploadBlob, { ...options, service, labelers, body })
   }
 
   /**
@@ -709,10 +967,48 @@ export class Client implements Agent {
    * @param did - The DID of the repository containing the blob
    * @param cid - The CID of the blob
    * @param options - Call options
+   *
+   * @note This method will ignore the `service` and `labelers` instance wide
+   * defaults, and will always use `null` unless explicitly overridden in the
+   * options.
+   *
+   * @see {@link getBlobStream} to stream the blob instead
    */
-  async getBlob(did: DidString, cid: CidString, options?: GetBlobOptions) {
-    return this.xrpc(com.atproto.sync.getBlob.main, {
+  async getBlob(
+    did: DidString,
+    cid: CidString,
+    { service = null, labelers = null, ...options }: GetBlobOptions = {},
+  ): Promise<XrpcResponse<typeof getBlob>> {
+    return this.xrpc(getBlob, {
       ...options,
+      service,
+      labelers,
+      params: { did, cid },
+    })
+  }
+
+  /**
+   * Same as {@link getBlob}, but returns the blob unread, as a
+   * {@link ReadableStream} (see {@link xrpcStream}).
+   *
+   * @example
+   * ```typescript
+   * await using response = await client.getBlobStream(did, cid)
+   *
+   * for await (const chunk of response.body) {
+   *   // ...
+   * }
+   * ```
+   */
+  async getBlobStream(
+    did: DidString,
+    cid: CidString,
+    { service = null, labelers = null, ...options }: GetBlobOptions = {},
+  ): Promise<XrpcStreamResponse<typeof getBlob>> {
+    return this.xrpcStream(getBlob, {
+      ...options,
+      service,
+      labelers,
       params: { did, cid },
     })
   }
@@ -729,17 +1025,24 @@ export class Client implements Agent {
    *
    * @example Query
    * ```typescript
-   * const profile = await client.call(app.bsky.actor.getProfile.main, {
+   * const profile = await client.call(app.bsky.actor.getProfile, {
    *   actor: 'alice.bsky.social'
    * })
    * ```
    *
    * @example Procedure
    * ```typescript
-   * const result = await client.call(com.atproto.repo.createRecord.main, {
+   * const result = await client.call(com.atproto.repo.createRecord, {
    *   repo: did,
    *   collection: 'app.bsky.feed.post',
    *   record: { text: 'Hello!' }
+   * })
+   * ```
+   *
+   * @example Action
+   * ```typescript
+   * const result = await client.call(updateProfile, (profile) => {
+   *   profile.displayName = 'Alice'
    * })
    * ```
    */
@@ -754,12 +1057,25 @@ export class Client implements Agent {
       : Restricted<'This procedure type requires an "input" argument'>,
   ): Promise<XrpcResponseBody<T>>
   public async call<const T extends Action>(
-    ns: void extends InferActionInput<T>
+    ns: undefined extends InferActionInput<T>
       ? Main<T>
       : Restricted<'This action type requires an "input" argument'>,
   ): Promise<InferActionOutput<T>>
+  // @NOTE Inferring the input and output from the action's own signature, rather
+  // than through InferActionInput / InferActionOutput, lets generic actions
+  // infer their type parameters from the input. Intersecting the input with its
+  // mapped type lowers the priority of the inference from the input, so that
+  // excess properties are still reported (for non-generic actions). A generic
+  // action fails the subtype relation when its input has optional properties
+  // left out, hence the guard on the next overload, which would otherwise be
+  // selected (with the type parameters of the action erased).
+  public async call<I, O>(
+    ns: (client: Client, input: I, options: ActionOptions) => O | Promise<O>,
+    arg: I & { [K in keyof I]: I[K] },
+    options?: ActionOptions,
+  ): Promise<O>
   public async call<const T extends Action | Procedure | Query>(
-    ns: Main<T>,
+    ns: Main<T> & SubtypePassGuard,
     arg: T extends Action
       ? InferActionInput<T>
       : T extends Procedure
@@ -815,7 +1131,7 @@ export class Client implements Agent {
    *
    * @example Creating a post
    * ```typescript
-   * const result = await client.create(app.bsky.feed.post.main, {
+   * const result = await client.create(app.bsky.feed.post, {
    *   text: 'Hello, world!',
    *   createdAt: new Date().toISOString()
    * })
@@ -824,10 +1140,12 @@ export class Client implements Agent {
    *
    * @example Creating a record with explicit rkey
    * ```typescript
-   * const result = await client.create(app.bsky.actor.profile.main, {
+   * const result = await client.create(app.bsky.actor.profile, {
    *   displayName: 'Alice'
    * }, { rkey: 'self' })
    * ```
+   *
+   * @see {@link createRecord} for a lower-level method that returns the raw response without schema validation
    */
   public async create<const T extends RecordSchema>(
     ns: NonNullable<unknown> extends CreateOptions<T>
@@ -848,8 +1166,7 @@ export class Client implements Agent {
     const schema: T = getMain(ns)
     const record = schema.build(input) as TypedLexMap<NsidString>
     if (options?.validateRequest) schema.validate(record)
-    const rkey = options.rkey ?? getDefaultRecordKey(schema)
-    if (rkey !== undefined) schema.keySchema.assert(rkey)
+    const rkey = rkeyForCreate(schema, options?.rkey)
     const response = await this.createRecord(record, rkey, options)
     return response.body
   }
@@ -860,6 +1177,8 @@ export class Client implements Agent {
    * @param ns - The record schema definition
    * @param options - Delete options (rkey required for non-literal keys)
    * @returns The delete output
+   *
+   * @see {@link deleteRecord} for a lower-level method that returns the raw response without schema validation
    */
   public async delete<const T extends RecordSchema>(
     ns: NonNullable<unknown> extends DeleteOptions<T>
@@ -875,9 +1194,7 @@ export class Client implements Agent {
     options: DeleteOptions<T> = {} as DeleteOptions<T>,
   ): Promise<DeleteOutput> {
     const schema = getMain(ns)
-    const rkey = schema.keySchema.parse(
-      options.rkey ?? getLiteralRecordKey(schema),
-    )
+    const rkey = rkeyFor(schema, options.rkey)
     const response = await this.deleteRecord(schema.$type, rkey, options)
     return response.body
   }
@@ -891,10 +1208,12 @@ export class Client implements Agent {
    *
    * @example
    * ```typescript
-   * const profile = await client.get(app.bsky.actor.profile.main)
+   * const profile = await client.get(app.bsky.actor.profile)
    * // profile.value is typed as app.bsky.actor.profile.Record
    * console.log(profile.value.displayName)
    * ```
+   *
+   * @see {@link getRecord} for a lower-level method that returns the raw record without schema validation
    */
   public async get<const T extends RecordSchema>(
     ns: T['key'] extends `literal:${string}`
@@ -903,16 +1222,14 @@ export class Client implements Agent {
   ): Promise<GetOutput<T>>
   public async get<const T extends RecordSchema>(
     ns: Main<T>,
-    options?: GetOptions<T>,
+    options: GetOptions<T>,
   ): Promise<GetOutput<T>>
   public async get<const T extends RecordSchema>(
     ns: Main<T>,
     options: GetOptions<T> = {} as GetOptions<T>,
   ): Promise<GetOutput<T>> {
     const schema = getMain(ns)
-    const rkey = schema.keySchema.parse(
-      options.rkey ?? getLiteralRecordKey(schema),
-    )
+    const rkey = rkeyFor(schema, options.rkey)
     const response = await this.getRecord(schema.$type, rkey, options)
     const value = schema.validate(response.body.value)
     return { ...response.body, value }
@@ -925,6 +1242,24 @@ export class Client implements Agent {
    * @param input - The record data
    * @param options - Put options (rkey required for non-literal keys)
    * @returns The put output including URI and CID
+   *
+   * @example Creating a new record
+   * ```typescript
+   * const result = await client.put(app.bsky.feed.post, {
+   *   text: 'Hello, world!',
+   *   createdAt: new Date().toISOString()
+   * })
+   * console.log(result.uri)
+   * ```
+   *
+   * @example Updating an existing record with explicit rkey
+   * ```typescript
+   * const result = await client.put(app.bsky.actor.profile, {
+   *   displayName: 'Alice'
+   * }, { rkey: 'self' })
+   * ```
+   *
+   * @see {@link putRecord} for a lower-level method that returns the raw record without schema validation
    */
   public async put<const T extends RecordSchema>(
     ns: NonNullable<unknown> extends PutOptions<T>
@@ -945,7 +1280,7 @@ export class Client implements Agent {
     const schema: T = getMain(ns)
     const record = schema.build(input) as TypedLexMap<NsidString>
     if (options?.validateRequest) schema.validate(record)
-    const rkey = options.rkey ?? getLiteralRecordKey(schema)
+    const rkey = rkeyFor(schema, options.rkey)
     const response = await this.putRecord(record, rkey, options)
     return response.body
   }
@@ -955,14 +1290,21 @@ export class Client implements Agent {
    *
    * @param ns - The record schema definition
    * @param options - List options
-   * @returns Records split into valid (matching schema) and invalid arrays
+   * @returns Records validated against the schema, with invalid records included as LexMap
    *
    * @example
    * ```typescript
-   * const result = await client.list(app.bsky.feed.post.main, { limit: 100 })
-   * console.log(`Found ${result.records.length} valid posts`)
-   * console.log(`Found ${result.invalid.length} invalid records`)
+   * const result = await client.list(app.bsky.feed.post, { limit: 100 })
+   * for (const record of result.records) {
+   *   if (record.valid) {
+   *     record.value // Fully typed
+   *   } else {
+   *     record.value // Invalid record, typed as LexMap
+   *   }
+   * }
    * ```
+   *
+   * @see {@link listRecords} for a lower-level method that returns the raw records without schema validation
    */
   async list<const T extends RecordSchema>(
     ns: Main<T>,
@@ -970,41 +1312,60 @@ export class Client implements Agent {
   ): Promise<ListOutput<T>> {
     const schema = getMain(ns)
     const { body } = await this.listRecords(schema.$type, options)
+    const records = body.records.map(processListRecord, schema)
+    return { ...body, records }
+  }
 
-    const records: ListRecord<Infer<T>>[] = []
-    const invalid: LexMap[] = []
+  /**
+   * Asynchronously iterates over all records in a collection, handling
+   * pagination automatically.
+   *
+   * @param ns - The record schema definition
+   * @param options - List options including limit and cursor
+   * @returns An async generator yielding each record validated against the schema
+   *
+   * @see {@link list} for a method that returns a single page of records
+   * @see {@link listRecords} for a lower-level method that returns raw records without schema validation
+   */
+  async *listAll<const T extends RecordSchema>(
+    ns: Main<T>,
+    { maxRetries = 3, ...options }: ListOptions = {},
+  ): AsyncGenerator<ListRecordItem<Infer<T>>, void, unknown> {
+    const schema = getMain(ns)
 
-    for (const record of body.records) {
-      const parsed = schema.safeValidate(record.value)
-      if (parsed.success) {
-        records.push({ ...record, value: parsed.value })
-      } else {
-        invalid.push(record.value)
+    do {
+      throwIfAborted(options.signal)
+
+      const { body } = await this.listRecords(schema.$type, {
+        ...options,
+        maxRetries,
+      })
+
+      // We don't use this.list() here so that we can lazily process records as
+      // they come in, rather than mapping and yielding the entire page at once.
+      for (const record of body.records) {
+        yield processListRecord.call(schema, record)
       }
-    }
 
-    return { ...body, records, invalid }
+      // If the server returns the same cursor, we may be in a loop. Stop
+      // iteration.
+      if (body.cursor && body.cursor === options.cursor) {
+        return
+      }
+
+      options.cursor = body.cursor
+    } while (options.cursor)
   }
 }
 
-function getDefaultRecordKey<const T extends RecordSchema>(
-  schema: T,
-): undefined | InferRecordKey<T> {
-  // Let the server generate the TID
-  if (schema.key === 'tid') return undefined
-  if (schema.key === 'any') return undefined
-
-  return getLiteralRecordKey(schema)
-}
-
-function getLiteralRecordKey<const T extends RecordSchema>(
-  schema: T,
-): InferRecordKey<T> {
-  if (schema.key.startsWith('literal:')) {
-    return schema.key.slice(8) as InferRecordKey<T>
+function processListRecord<T extends RecordSchema>(
+  this: T,
+  record: ListRecordsRecord,
+): ListRecordItem<Infer<T>> {
+  const result = this.safeValidate(record.value)
+  if (result.success) {
+    return { ...record, valid: true, value: result.value }
+  } else {
+    return { ...record, valid: false, error: result.reason }
   }
-
-  throw new TypeError(
-    `An "rkey" must be provided for record key type "${schema.key}" (${schema.$type})`,
-  )
 }

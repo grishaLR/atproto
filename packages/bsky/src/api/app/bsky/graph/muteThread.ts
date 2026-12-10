@@ -1,11 +1,11 @@
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
-import { MuteOperation_Type } from '../../../../proto/bsync_pb'
+import { MuteOperation_Type } from '../../../../proto/bsync_pb.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.graph.muteThread, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardWriteService(),
     handler: async ({ auth, input }) => {
       const { root } = input.body
       const requester = auth.credentials.iss

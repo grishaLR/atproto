@@ -1,11 +1,11 @@
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
-import { app } from '../../../../lexicons'
-import { Namespaces } from '../../../../stash'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
+import { app } from '../../../../lexicons/index.js'
+import { Namespaces } from '../../../../stash.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.draft.deleteDraft, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardWriteService(),
     handler: async ({ input, auth }) => {
       const actorDid = auth.credentials.iss
       const { id } = input.body

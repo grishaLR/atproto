@@ -1,26 +1,39 @@
-import { Insertable, Selectable, sql } from 'kysely'
-import { $Typed, Cid, getBlobCidString, lexParse } from '@atproto/lex'
+import { type Insertable, type Selectable, sql } from 'kysely'
+import { type Cid, getBlobCidString } from '@atproto/lex-data'
+import { lexParse, lexStringify } from '@atproto/lex-json'
+import type { $Typed } from '@atproto/lex-schema'
 import { AtUri, normalizeDatetimeAlways } from '@atproto/syntax'
-import { app } from '../../../../lexicons'
+import { NOTIFICATION_REASON } from '../../../../api/app/bsky/notification/constants.js'
+import { app } from '../../../../lexicons/index.js'
 import {
   postUriToPostgateUri,
   postUriToThreadgateUri,
   uriToDid,
-} from '../../../../util/uris'
-import { RecordWithMedia } from '../../../../views/types'
-import { parsePostgate } from '../../../../views/util'
-import { BackgroundQueue } from '../../background'
-import { Database } from '../../db'
-import { DatabaseSchema, DatabaseSchemaType } from '../../db/database-schema'
-import { Notification } from '../../db/tables/notification'
-import { countAll, excluded } from '../../db/util'
+} from '../../../../util/uris.js'
+import type { RecordWithMedia } from '../../../../views/types.js'
+import { parsePostgate } from '../../../../views/util.js'
+import type { BackgroundQueue } from '../../background.js'
+import type {
+  DatabaseSchema,
+  DatabaseSchemaType,
+} from '../../db/database-schema.js'
+import type { Database } from '../../db/index.js'
+import type { Notification } from '../../db/tables/notification.js'
+import { countAll, excluded } from '../../db/util.js'
 import {
   getAncestorsAndSelfQb,
   getDescendentsQb,
   invalidReplyRoot as checkInvalidReplyRoot,
   violatesThreadGate as checkViolatesThreadGate,
-} from '../../util'
-import { RecordProcessor } from '../processor'
+} from '../../util.js'
+import {
+  POST_EDIT_LIMIT,
+  POST_EDIT_WINDOW_MS,
+  PostEditLimitError,
+  PostEditWindowError,
+  validatePostEdit,
+} from '../post-edit.js'
+import { RecordProcessor } from '../processor.js'
 
 type Notif = Insertable<Notification>
 type Post = Selectable<DatabaseSchemaType['post']>
@@ -28,6 +41,7 @@ type PostEmbedImage = DatabaseSchemaType['post_embed_image']
 type PostEmbedExternal = DatabaseSchemaType['post_embed_external']
 type PostEmbedRecord = DatabaseSchemaType['post_embed_record']
 type PostEmbedVideo = DatabaseSchemaType['post_embed_video']
+type PostEmbedGalleryImage = DatabaseSchemaType['post_embed_gallery_image']
 type PostAncestor = {
   uri: string
   height: number
@@ -47,6 +61,7 @@ type IndexedPost = {
     | PostEmbedExternal
     | PostEmbedRecord
     | PostEmbedVideo
+    | PostEmbedGalleryImage[]
   )[]
   ancestors?: PostAncestor[]
   descendents?: PostDescendent[]
@@ -119,6 +134,26 @@ const insertFn = async (
         .set({ invalidReplyRoot, violatesThreadGate })
         .executeTakeFirst()
     }
+    // Denormalized OP replies per thread, mirroring the production dataplane.
+    // Updates replace derived rows, so the conflict path revives a soft-deleted reply.
+    // Includes all OP replies, regardless of where they occur in the tree.
+    if (obj.reply.parent.uri && post.creator === uriToDid(obj.reply.root.uri)) {
+      await db
+        .insertInto('op_thread_reply')
+        .values({
+          rootUri: obj.reply.root.uri,
+          parentUri: obj.reply.parent.uri,
+          uri: post.uri,
+          deletedAt: null,
+        })
+        .onConflict((oc) =>
+          oc.columns(['rootUri', 'uri']).doUpdateSet({
+            parentUri: excluded(db, 'parentUri'),
+            deletedAt: null,
+          }),
+        )
+        .execute()
+    }
   }
 
   const facets = (obj.facets || [])
@@ -144,6 +179,7 @@ const insertFn = async (
     | PostEmbedExternal
     | PostEmbedRecord
     | PostEmbedVideo
+    | PostEmbedGalleryImage[]
   )[] = []
   const postEmbeds = separateEmbeds(obj.embed)
   for (const postEmbed of postEmbeds) {
@@ -238,6 +274,27 @@ const insertFn = async (
       embeds.push(videoEmbed)
 
       await db.insertInto('post_embed_video').values(videoEmbed).execute()
+    } else if (app.bsky.embed.gallery.$matches(postEmbed)) {
+      // Gallery items are a union; today only `#image` exists, but we
+      // defensively skip unknown variants for forward-compat.
+      const galleryImages: PostEmbedGalleryImage[] = []
+      postEmbed.items.forEach((item, i) => {
+        if (app.bsky.embed.gallery.image.$matches(item)) {
+          galleryImages.push({
+            postUri: uri.toString(),
+            position: i,
+            imageCid: getBlobCidString(item.image),
+            alt: item.alt,
+          })
+        }
+      })
+      if (galleryImages.length > 0) {
+        embeds.push(galleryImages)
+        await db
+          .insertInto('post_embed_gallery_image')
+          .values(galleryImages)
+          .execute()
+      }
     }
   }
 
@@ -285,7 +342,7 @@ const notifsForInsert = (obj: IndexedPost) => {
     if (facet.type === 'mention') {
       maybeNotify({
         did: facet.value,
-        reason: 'mention',
+        reason: NOTIFICATION_REASON.MENTION,
         author: obj.post.creator,
         recordUri: obj.post.uri,
         recordCid: obj.post.cid,
@@ -301,7 +358,7 @@ const notifsForInsert = (obj: IndexedPost) => {
         if (embedUri.collection === app.bsky.feed.post.$type) {
           maybeNotify({
             did: embedUri.host,
-            reason: 'quote',
+            reason: NOTIFICATION_REASON.QUOTE,
             reasonSubject: embedUri.toString(),
             author: obj.post.creator,
             recordUri: obj.post.uri,
@@ -328,7 +385,7 @@ const notifsForInsert = (obj: IndexedPost) => {
       const ancestorUri = new AtUri(ancestor.uri)
       maybeNotify({
         did: ancestorUri.host,
-        reason: 'reply',
+        reason: NOTIFICATION_REASON.REPLY,
         reasonSubject: ancestorUri.toString(),
         author: obj.post.creator,
         recordUri: obj.post.uri,
@@ -349,7 +406,7 @@ const notifsForInsert = (obj: IndexedPost) => {
         const ancestorUri = new AtUri(ancestor.uri)
         maybeNotify({
           did: ancestorUri.host,
-          reason: 'reply',
+          reason: NOTIFICATION_REASON.REPLY,
           reasonSubject: ancestorUri.toString(),
           author: descendent.creator,
           recordUri: descendent.uri,
@@ -374,15 +431,30 @@ const deleteFn = async (
       .where('uri', '=', uriStr)
       .returningAll()
       .executeTakeFirst(),
-    db.deleteFrom('feed_item').where('postUri', '=', uriStr).executeTakeFirst(),
+    db.deleteFrom('feed_item').where('uri', '=', uriStr).executeTakeFirst(),
+    // Soft delete rather than remove, mirroring the production dataplane: the
+    // OP thread walk can still route through a deleted reply to replies that
+    // outlive it.
+    db
+      .updateTable('op_thread_reply')
+      .where('uri', '=', uriStr)
+      .set({ deletedAt: new Date().toISOString() })
+      .executeTakeFirst(),
   ])
-  await db.deleteFrom('quote').where('subject', '=', uriStr).execute()
   const deletedEmbeds: (
     | PostEmbedImage[]
     | PostEmbedExternal
     | PostEmbedRecord
+    | PostEmbedVideo
+    | PostEmbedGalleryImage[]
   )[] = []
-  const [deletedImgs, deletedExternals, deletedPosts] = await Promise.all([
+  const [
+    deletedImgs,
+    deletedExternals,
+    deletedPosts,
+    deletedVideo,
+    deletedGalleryImgs,
+  ] = await Promise.all([
     db
       .deleteFrom('post_embed_image')
       .where('postUri', '=', uriStr)
@@ -398,12 +470,28 @@ const deleteFn = async (
       .where('postUri', '=', uriStr)
       .returningAll()
       .executeTakeFirst(),
+    db
+      .deleteFrom('post_embed_video')
+      .where('postUri', '=', uriStr)
+      .returningAll()
+      .executeTakeFirst(),
+    db
+      .deleteFrom('post_embed_gallery_image')
+      .where('postUri', '=', uriStr)
+      .returningAll()
+      .execute(),
   ])
   if (deletedImgs.length) {
     deletedEmbeds.push(deletedImgs)
   }
   if (deletedExternals) {
     deletedEmbeds.push(deletedExternals)
+  }
+  if (deletedVideo) {
+    deletedEmbeds.push(deletedVideo)
+  }
+  if (deletedGalleryImgs.length) {
+    deletedEmbeds.push(deletedGalleryImgs)
   }
   if (deletedPosts) {
     const embedUri = new AtUri(deletedPosts.embedUri)
@@ -457,10 +545,11 @@ const updateAggregates = async (db: DatabaseSchema, postIdx: IndexedPost) => {
           replyCount: db
             .selectFrom('post')
             .where('post.replyParent', '=', postIdx.post.replyParent)
-            .where((qb) =>
-              qb
-                .where('post.violatesThreadGate', 'is', null)
-                .orWhere('post.violatesThreadGate', '=', false),
+            .where((eb) =>
+              eb.or([
+                eb('post.violatesThreadGate', 'is', null),
+                eb('post.violatesThreadGate', '=', false),
+              ]),
             )
             .select(countAll.as('count')),
         })
@@ -485,9 +574,92 @@ const updateAggregates = async (db: DatabaseSchema, postIdx: IndexedPost) => {
   await Promise.all([replyCountQb?.execute(), postsCountQb.execute()])
 }
 
+export class PostRecordProcessor extends RecordProcessor<
+  typeof app.bsky.feed.post.main,
+  IndexedPost
+> {
+  override async deleteRecord(uri: AtUri, cascading = false) {
+    await super.deleteRecord(uri, cascading)
+    const uriString = uri.toString()
+    await Promise.all([
+      this.db
+        .deleteFrom('feed_item')
+        .where('postUri', '=', uriString)
+        .execute(),
+      this.db.deleteFrom('quote').where('subject', '=', uriString).execute(),
+    ])
+  }
+
+  override async updateRecord(
+    uri: AtUri,
+    cid: Cid,
+    obj: unknown,
+    timestamp: string,
+    opts?: { disableNotifs?: boolean },
+  ) {
+    this.assertValidRecord(obj)
+    const uriString = uri.toString()
+    const cidString = cid.toString()
+    const current = await this.db
+      .selectFrom('record')
+      .where('uri', '=', uriString)
+      .select(['cid', 'json', 'indexedAt', 'editedAt'])
+      .forUpdate()
+      .executeTakeFirst()
+
+    if (!current) {
+      return super.updateRecord(uri, cid, obj, timestamp, opts)
+    }
+    if (current.cid === cidString) return
+
+    const timestampMs = new Date(timestamp).getTime()
+    const currentVersionAt = current.editedAt ?? current.indexedAt
+    if (timestampMs < new Date(currentVersionAt).getTime()) return
+    if (
+      timestampMs >
+      new Date(current.indexedAt).getTime() + POST_EDIT_WINDOW_MS
+    ) {
+      throw new PostEditWindowError('Post edit window expired')
+    }
+
+    const retainedVersions = await this.db
+      .selectFrom('post_version')
+      .where('uri', '=', uriString)
+      .select(({ fn }) => fn.countAll<number>().as('count'))
+      .executeTakeFirstOrThrow()
+    if (retainedVersions.count >= POST_EDIT_LIMIT) {
+      throw new PostEditLimitError('Post edit limit reached')
+    }
+
+    validatePostEdit(lexParse(current.json), obj)
+    await this.db
+      .insertInto('post_version')
+      .values({
+        uri: uriString,
+        cid: current.cid,
+        json: current.json,
+        editedAt: current.editedAt,
+      })
+      .execute()
+    await this.db
+      .updateTable('record')
+      .where('uri', '=', uriString)
+      .set({
+        cid: cidString,
+        json: lexStringify(obj),
+        editedAt: timestamp,
+      })
+      .execute()
+    await this.replaceIndexedRecord(uri, cid, obj, timestamp, opts)
+  }
+}
+
 export type PluginType = ReturnType<typeof makePlugin>
-export const makePlugin = (db: Database, background: BackgroundQueue) => {
-  return new RecordProcessor(db, background, {
+export function makePlugin(
+  db: Database,
+  background: BackgroundQueue<Database>,
+): PostRecordProcessor {
+  return new PostRecordProcessor(db, background, {
     schema: app.bsky.feed.post.main,
     insertFn,
     findDuplicate,

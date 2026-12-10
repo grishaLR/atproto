@@ -1,4 +1,4 @@
-import { ColumnType } from 'kysely'
+import type { ColumnType } from 'kysely'
 
 export interface Record {
   uri: string
@@ -6,6 +6,7 @@ export interface Record {
   did: string
   json: string
   indexedAt: string
+  editedAt: string | null
   takedownRef: string | null
   tags: ColumnType<string[] | null, string | undefined, string> | null
 }

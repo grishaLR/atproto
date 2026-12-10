@@ -1,29 +1,52 @@
+import type { LexMap } from '@atproto/lex-data'
+import type {
+  DatetimeString,
+  DidString,
+  Unknown$Type,
+} from '@atproto/lex-schema'
+import { currentDatetimeString } from '@atproto/lex-schema'
 import { InvalidRequestError } from '@atproto/xrpc-server'
-import { Database } from '../db'
-import { Member } from '../lexicon/types/tools/ozone/team/defs'
+import type { Database } from '../db/index.js'
+import { TimeIdKeyset, paginate } from '../db/pagination.js'
+import { tools } from '../lexicons/index.js'
 import {
   AlreadyInTargetState,
   InvalidStateTransition,
   handleReportUpdate,
-} from './handle-report-update'
+} from './handle-report-update.js'
+import { getActivityMetadata } from './metadata.js'
+import { notifyReportActivities } from './notifications.js'
+
+const VALID_ACTIVITY_TYPES = new Set([
+  'queueActivity',
+  'assignmentActivity',
+  'escalationActivity',
+  'closeActivity',
+  'reopenActivity',
+  'noteActivity',
+] as const)
 
 export type ActivityType =
-  | 'queueActivity'
-  | 'assignmentActivity'
-  | 'escalationActivity'
-  | 'closeActivity'
-  | 'reopenActivity'
-  | 'noteActivity'
+  typeof VALID_ACTIVITY_TYPES extends Set<infer T> ? T : never
+
+export function isActivityType(value: unknown): value is ActivityType {
+  return (VALID_ACTIVITY_TYPES as Set<unknown>).has(value)
+}
 
 export type CreateActivityParams = {
-  reportId: number
+  /** Exactly one of reportId or eventId must be provided. */
+  reportId?: number
+  /** Resolves the report created from this report moderation event. */
+  eventId?: number
   activityType: ActivityType
   internalNote?: string
   publicNote?: string
   meta?: Record<string, unknown>
   /** Set true for activities created by automated processes (e.g. queue router). */
   isAutomated?: boolean
-  createdBy: string
+  createdBy: DidString
+  inboxStartAt?: DatetimeString
+  inboxPushEnabled?: boolean
 }
 
 export async function createReportActivity(
@@ -32,27 +55,43 @@ export async function createReportActivity(
 ) {
   const {
     reportId,
+    eventId,
     activityType,
     internalNote,
     publicNote,
-    meta,
     isAutomated = false,
     createdBy,
   } = params
 
+  const metadata = getActivityMetadata(params.meta)
+
+  if ((reportId === undefined) === (eventId === undefined)) {
+    throw new InvalidRequestError(
+      'Exactly one of reportId or eventId must be provided',
+    )
+  }
+
   return db.transaction(async (dbTxn) => {
     // Lock the report row for the duration of the transaction to prevent
     // concurrent writes from racing on status validation + update.
+    // Report rows have a unique constraint on eventId, so either lookup
+    // locks at most one row.
     const report = await dbTxn.db
       .selectFrom('report')
-      .select(['id', 'status'])
-      .where('id', '=', reportId)
+      .select(['id', 'status', 'reportType'])
+      .where((eb) =>
+        reportId !== undefined
+          ? eb('id', '=', reportId)
+          : eb('eventId', '=', eventId ?? -1),
+      )
       .forUpdate()
       .executeTakeFirst()
 
     if (!report) {
       throw new InvalidRequestError(
-        `Report ${reportId} not found`,
+        reportId !== undefined
+          ? `Report ${reportId} not found`
+          : `Report for event ${eventId} not found`,
         'ReportNotFound',
       )
     }
@@ -73,7 +112,7 @@ export async function createReportActivity(
       throw err
     }
 
-    const now = new Date().toISOString()
+    const now = currentDatetimeString()
 
     if (result.nextStatus !== null) {
       const updateSet: Record<string, string | null> = {
@@ -88,25 +127,53 @@ export async function createReportActivity(
       await dbTxn.db
         .updateTable('report')
         .set(updateSet)
-        .where('id', '=', reportId)
+        .where('id', '=', report.id)
         .execute()
     }
 
     const [activity] = await dbTxn.db
       .insertInto('report_activity')
       .values({
-        reportId,
+        reportId: report.id,
         activityType,
         previousStatus: result.activity?.previousStatus ?? null,
         internalNote: internalNote ?? null,
         publicNote: publicNote ?? null,
-        meta: meta ?? null,
+        meta:
+          metadata || activityType === 'closeActivity'
+            ? {
+                ...metadata,
+                ...(activityType === 'closeActivity'
+                  ? {
+                      resolution: 'noAction',
+                      ...(report.reportType ===
+                      tools.ozone.report.defs.ReasonAppeal
+                        ? { appealOutcome: 'denied' }
+                        : {}),
+                    }
+                  : {}),
+              }
+            : null,
         isAutomated,
         createdBy,
         createdAt: now,
       })
       .returningAll()
       .execute()
+
+    await notifyReportActivities(
+      dbTxn,
+      [
+        {
+          reportId: report.id,
+          activityId: activity.id,
+          activityType,
+          createdAt: now,
+        },
+      ],
+      params.inboxStartAt,
+      params.inboxPushEnabled,
+    )
 
     return activity
   })
@@ -120,8 +187,8 @@ export type BulkActivityInsert = {
   publicNote?: string
   meta?: unknown
   isAutomated: boolean
-  createdBy: string
-  createdAt: string
+  createdBy: DidString
+  createdAt: DatetimeString
 }
 
 /**
@@ -190,15 +257,70 @@ export async function listReportActivities(
   return { activities, cursor: nextCursor }
 }
 
+export async function queryReportActivities(
+  db: Database,
+  params: tools.ozone.report.queryActivities.$Params,
+) {
+  const {
+    activityTypes,
+    createdAfter,
+    createdBefore,
+    sortDirection,
+    limit,
+    cursor,
+  } = params
+  const { ref } = db.db.dynamic
+
+  let builder = db.db.selectFrom('report_activity').selectAll()
+
+  if (activityTypes && activityTypes.length > 0) {
+    builder = builder.where('activityType', 'in', activityTypes)
+  }
+  if (createdAfter) {
+    builder = builder.where('createdAt', '>=', createdAfter)
+  }
+  if (createdBefore) {
+    builder = builder.where('createdAt', '<=', createdBefore)
+  }
+
+  const keyset = new TimeIdKeyset(
+    ref('report_activity.createdAt'),
+    ref('report_activity.id'),
+  )
+  const paginatedBuilder = paginate(builder, {
+    limit,
+    cursor,
+    keyset,
+    direction: sortDirection,
+    tryIndex: true,
+  })
+
+  const activities = await paginatedBuilder.execute()
+  return { activities, cursor: keyset.packFromResult(activities) }
+}
+
 function buildActivityObject(
   activityType: string,
   previousStatus: string | null,
-): { $type: string; [k: string]: unknown } {
-  const $type = `tools.ozone.report.defs#${activityType}`
-  if (previousStatus !== null) {
-    return { $type, previousStatus }
+  meta: unknown,
+): tools.ozone.report.defs.ReportActivityView['activity'] {
+  const $type = `tools.ozone.report.defs#${activityType}` as Unknown$Type
+  if (activityType === 'unassignmentActivity') {
+    return {
+      $type: tools.ozone.report.defs.unassignmentActivity.$type,
+      previousStatus: previousStatus ?? undefined,
+      nextStatus:
+        meta !== null &&
+        typeof meta === 'object' &&
+        'nextStatus' in meta &&
+        typeof meta.nextStatus === 'string'
+          ? meta.nextStatus
+          : undefined,
+    }
   }
-  return { $type }
+  return (
+    previousStatus !== null ? { $type, previousStatus } : { $type }
+  ) as tools.ozone.report.defs.ReportActivityView['activity']
 }
 
 export function formatActivityView(
@@ -211,10 +333,11 @@ export function formatActivityView(
     publicNote: string | null
     meta: unknown
     isAutomated: boolean
-    createdBy: string
-    createdAt: string
+    createdBy: DidString
+    createdAt: DatetimeString
   },
-  memberViews?: Map<string, Member>,
+  memberViews?: Map<string, tools.ozone.team.defs.Member>,
+  reportViews?: Map<number, tools.ozone.report.defs.ReportView>,
 ) {
   return {
     id: activity.id,
@@ -222,13 +345,15 @@ export function formatActivityView(
     activity: buildActivityObject(
       activity.activityType,
       activity.previousStatus,
+      activity.meta,
     ),
     internalNote: activity.internalNote ?? undefined,
     publicNote: activity.publicNote ?? undefined,
-    meta: (activity.meta as Record<string, unknown>) ?? undefined,
+    meta: (activity.meta as LexMap) ?? undefined,
     isAutomated: activity.isAutomated,
     createdBy: activity.createdBy,
     moderator: memberViews?.get(activity.createdBy),
+    report: reportViews?.get(activity.reportId),
     createdAt: activity.createdAt,
   }
 }

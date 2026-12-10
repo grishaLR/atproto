@@ -1,144 +1,93 @@
-import { XIcon } from '@phosphor-icons/react'
-import * as ToastBase from '@radix-ui/react-toast'
-import { clsx } from 'clsx'
-import { createContext, useContext, useMemo, useRef, useState } from 'react'
+import type { MessageDescriptor } from '@lingui/core'
+import { useLingui } from '@lingui/react'
+import { type ReactNode, createContext, useContext, useMemo } from 'react'
+import { Toaster, toast } from '#/components/ui/toast.tsx'
+import { errorToNotification } from '#/lib/notification-message.ts'
 
 type Variant = 'success' | 'warning' | 'error' | 'info'
 
 export type NotificationOptions = {
-  variant: Variant
-  title: string
-  description?: string
+  variant?: Variant
+  title: string | MessageDescriptor
+  description?: string | MessageDescriptor
   duration?: number
 }
 
+export type ErrorNotificationOptions = Partial<NotificationOptions>
+
 export interface NotificationHandler {
-  update(options: Partial<NotificationOptions>): void
   close(): void
 }
 
 export type NotificationsValue = {
   notify(options: NotificationOptions): NotificationHandler
+  notifyError(
+    err: unknown,
+    options?: ErrorNotificationOptions,
+  ): NotificationHandler
 }
 
 const NotificationsContext = createContext<NotificationsValue>({
   notify: (options) => {
     console.warn('Notification triggered without a provider:', options)
-    return { update() {}, close() {} }
+    return { close() {} }
+  },
+  notifyError: (err, _options) => {
+    console.error('Error notification triggered without a provider:', err)
+    return { close() {} }
   },
 })
 NotificationsContext.displayName = 'NotificationsContext'
 
-const borderColors: Record<Variant, string> = {
-  success: 'border-success-200 dark:border-success-900',
-  warning: 'border-warning-200 dark:border-warning-900',
-  error: 'border-error-200 dark:border-error-900',
-  info: 'border-info-200 dark:border-info-900',
-}
-const bgColors: Record<Variant, string> = {
-  success: 'bg-success-50 dark:bg-success-975',
-  warning: 'bg-warning-100 dark:bg-warning-975',
-  error: 'bg-error-50 dark:bg-error-975',
-  info: 'bg-info-50 dark:bg-info-975',
-}
-const textColors: Record<Variant, string> = {
-  success: 'text-success-900 dark:text-success-400',
-  warning: 'text-warning-800 dark:text-warning-400',
-  error: 'text-error-800 dark:text-error-50',
-  info: 'text-info-900 dark:text-info-400',
+export type NotificationsProviderProps = {
+  children?: ReactNode
+  duration?: number
 }
 
 export function NotificationsProvider({
   children,
   duration = 5000,
-  swipeDirection = 'down',
-  ...props
-}: ToastBase.ToastProviderProps) {
-  const [notifications, setNotifications] = useState<
-    ReadonlyArray<{
-      id: number
-      handler: NotificationHandler
-      options: NotificationOptions
-    }>
-  >([])
+}: NotificationsProviderProps) {
+  const { _ } = useLingui()
 
-  const idRef = useRef(0)
+  const value = useMemo<NotificationsValue>(() => {
+    const translate = (message: string | MessageDescriptor) =>
+      typeof message === 'string' ? message : _(message)
 
-  const value = useMemo<NotificationsValue>(
-    () => ({
-      notify: (options) => {
-        const id = idRef.current++
+    const notify = ({
+      variant = 'success',
+      title,
+      description,
+      duration: dur = duration,
+    }: NotificationOptions): NotificationHandler => {
+      const id = toast.add({
+        type: variant,
+        title: translate(title),
+        description: description ? translate(description) : undefined,
+        timeout: dur,
+      })
 
-        const handler: NotificationHandler = {
-          update(options) {
-            setNotifications((prev) => {
-              return prev.map((d) =>
-                d.id === id
-                  ? { ...d, options: { ...d.options, ...options } }
-                  : d,
-              )
-            })
+      return { close: () => toast.close(id) }
+    }
 
-            if (options.duration != null) {
-              clearTimeout(timer)
-              timer = setTimeout(handler.close, options.duration)
-            }
-          },
-          close: () => {
-            clearTimeout(timer)
-            setNotifications((prev) => prev.filter((d) => d.id !== id))
-          },
-        }
+    const notifyError = (
+      err: unknown,
+      options?: ErrorNotificationOptions,
+    ): NotificationHandler =>
+      notify({ ...options, ...errorToNotification(err, options) })
 
-        let timer = setTimeout(handler.close, options.duration ?? duration)
-        setNotifications((prev) => [...prev, { id, handler, options }])
-
-        return handler
-      },
-    }),
-    [],
-  )
+    return { notify, notifyError }
+  }, [_, duration])
 
   return (
-    <ToastBase.Provider swipeDirection={swipeDirection} duration={0} {...props}>
-      <NotificationsContext value={value}>{children}</NotificationsContext>
+    <NotificationsContext value={value}>
+      {children}
 
-      {notifications.map(
-        ({ id, handler, options: { description, title, variant } }) => (
-          <ToastBase.Root
-            key={id}
-            className={clsx(
-              'relative mb-4 rounded-2xl border py-3 pl-6 pr-8 shadow-lg',
-              'shadow-contrast-900/15 dark:shadow-contrast-0/60',
-              borderColors[variant],
-              bgColors[variant],
-            )}
-          >
-            <ToastBase.Title
-              className={clsx(
-                'text-sm font-semibold leading-snug',
-                textColors[variant],
-              )}
-            >
-              {title}
-            </ToastBase.Title>
-            {description && (
-              <ToastBase.Description className={clsx(textColors[variant])}>
-                {description}
-              </ToastBase.Description>
-            )}
-            <ToastBase.Close
-              className="absolute right-4 top-1/2 -translate-y-1/2"
-              onClick={handler.close}
-            >
-              <XIcon className={clsx('size-5', textColors[variant])} />
-            </ToastBase.Close>
-          </ToastBase.Root>
-        ),
-      )}
-
-      <ToastBase.Viewport className="fixed bottom-0 left-6 right-6 mx-auto max-w-[400px] pt-8" />
-    </ToastBase.Provider>
+      {/* @NOTE The toaster lives inside the provider (rather than being mounted
+        separately by each entry page) so that a page can never end up with a
+        notifications context whose toasts have nowhere to render. */}
+      <Toaster />
+    </NotificationsContext>
   )
 }
 

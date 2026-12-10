@@ -1,20 +1,22 @@
-import { Timestamp } from '@bufbuild/protobuf'
+import type { Timestamp } from '@bufbuild/protobuf'
 import {
+  type Cid,
+  type LexValue,
+  type TypedLexMap,
+  parseCidSafe,
+} from '@atproto/lex-data'
+import { type LexParseOptions, lexParseJsonBytes } from '@atproto/lex-json'
+import type {
   AtUriString,
-  Cid,
   InferInput,
   InferOutput,
-  LexParseOptions,
-  LexValue,
   RecordSchema,
   Schema,
-  TypedLexMap,
   ValidateOptions,
-  lexParseJsonBytes,
-  parseCidSafe,
-} from '@atproto/lex'
+} from '@atproto/lex-schema'
 import { AtUri } from '@atproto/syntax'
-import { Record as RecordEntry } from '../proto/bsky_pb'
+import { app } from '../lexicons/index.js'
+import type { Record as RecordEntry } from '../proto/bsky_pb.js'
 
 const PARSE_OPTIONS: LexParseOptions & ValidateOptions = {
   strict: false,
@@ -197,3 +199,16 @@ export const isActivitySubscriptionEnabled = ({
   post: boolean
   reply: boolean
 }): boolean => post || reply
+
+export const getStarterPackUriFromNotification = (
+  reasonSubject?: string | null,
+): AtUriString | undefined => {
+  if (!reasonSubject) return
+  try {
+    const parsed = new AtUri(reasonSubject)
+    if (parsed.collection !== app.bsky.graph.starterpack.$type) return
+    return reasonSubject as AtUriString
+  } catch {
+    return
+  }
+}

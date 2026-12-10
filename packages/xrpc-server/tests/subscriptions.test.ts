@@ -1,18 +1,31 @@
-import * as http from 'node:http'
-import { AddressInfo } from 'node:net'
-import { WebSocket, createWebSocketStream } from 'ws'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import { describe, expect, onTestFinished, test } from 'vitest'
+import { WebSocket, WebSocketServer, createWebSocketStream } from 'ws'
 import { wait } from '@atproto/common'
-import { LexiconDoc, Lexicons } from '@atproto/lexicon'
-import { ErrorFrame, Frame, MessageFrame, Subscription, byFrame } from '../src'
-import * as xrpcServer from '../src'
+import { type LexiconDoc, Lexicons } from '@atproto/lexicon'
+import {
+  ErrorFrame,
+  type Frame,
+  MessageFrame,
+  type StreamContext,
+  Subscription,
+  byFrame,
+} from '../src/index.js'
 import {
   basicAuthHeaders,
   buildAddLexicons,
   buildMethodLexicons,
-  closeServer,
   createBasicAuth,
   createServer,
-} from './_util'
+} from './_util.js'
+
+function closeWebSocketServer(wss: WebSocketServer) {
+  for (const client of wss.clients) client.terminate()
+  return new Promise<void>((resolve, reject) =>
+    wss.close((err) => (err ? reject(err) : resolve())),
+  )
+}
 
 const LEXICONS = [
   {
@@ -107,18 +120,14 @@ const LEXICONS = [
 ] as const satisfies LexiconDoc[]
 
 const handlers = {
-  'io.example.streamOne': async function* ({
-    params,
-  }: xrpcServer.StreamContext) {
+  'io.example.streamOne': async function* ({ params }: StreamContext) {
     const countdown = Number(params.countdown ?? 0)
     for (let i = countdown; i >= 0; i--) {
       await wait(0)
       yield { $type: 'io.example.streamOne#countdownStatus', count: i }
     }
   },
-  'io.example.streamTwo': async function* ({
-    params,
-  }: xrpcServer.StreamContext) {
+  'io.example.streamTwo': async function* ({ params }: StreamContext) {
     const countdown = Number(params.countdown ?? 0)
     for (let i = countdown; i >= 0; i--) {
       await wait(200)
@@ -140,24 +149,20 @@ const handlers = {
 }
 
 for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
+  const it = test
+    .extend('server', { scope: 'file' }, () => buildServer(LEXICONS, handlers))
+    .extend('port', { scope: 'file' }, async ({ server }, { onCleanup }) => {
+      const s = await createServer(server)
+      onCleanup(() => s[Symbol.asyncDispose]())
+      return (s.address() as AddressInfo).port
+    })
+
   describe(buildServer, () => {
     // @NOTE we need to clone because "new Lexicons" will mutate the lexicon
     // definitions
     const lex = new Lexicons(structuredClone(LEXICONS))
 
-    let server: xrpcServer.Server
-    let s: http.Server
-    let port: number
-    beforeAll(async () => {
-      server = await buildServer(LEXICONS, handlers)
-      s = await createServer(server)
-      port = (s.address() as AddressInfo).port
-    })
-    afterAll(async () => {
-      if (s) await closeServer(s)
-    })
-
-    it('streams messages', async () => {
+    it('streams messages', async ({ port }) => {
       const ws = new WebSocket(
         `ws://localhost:${port}/xrpc/io.example.streamOne?countdown=5`,
       )
@@ -177,7 +182,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
       ])
     })
 
-    it('streams messages in a union', async () => {
+    it('streams messages in a union', async ({ port }) => {
       const ws = new WebSocket(
         `ws://localhost:${port}/xrpc/io.example.streamTwo?countdown=5`,
       )
@@ -198,7 +203,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
       ])
     })
 
-    it('resolves auth into handler', async () => {
+    it('resolves auth into handler', async ({ port }) => {
       const ws = new WebSocket(
         `ws://localhost:${port}/xrpc/io.example.streamAuth`,
         {
@@ -231,7 +236,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
       ])
     })
 
-    it('errors immediately on bad parameter', async () => {
+    it('errors immediately on bad parameter', async ({ port }) => {
       const ws = new WebSocket(
         `ws://localhost:${port}/xrpc/io.example.streamOne`,
       )
@@ -251,7 +256,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
       ])
     })
 
-    it('errors immediately on bad auth', async () => {
+    it('errors immediately on bad auth', async ({ port }) => {
       const ws = new WebSocket(
         `ws://localhost:${port}/xrpc/io.example.streamAuth`,
         {
@@ -275,18 +280,104 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
       ])
     })
 
-    it('does not websocket upgrade at bad endpoint', async () => {
+    it('does not websocket upgrade at bad endpoint', async ({ port }) => {
       const ws = new WebSocket(`ws://localhost:${port}/xrpc/does.not.exist`)
       const drainStream = async () => {
-        for await (const bytes of createWebSocketStream(ws)) {
-          bytes // drain
+        for await (const _bytes of createWebSocketStream(ws)) {
+          // drain
         }
       }
       await expect(drainStream).rejects.toHaveProperty('code', 'ECONNRESET')
     })
 
+    describe('Subscription liveness', () => {
+      it('a bare abort() closes 1000, not 1006', async () => {
+        // This is how @atproto/sync's Firehose shuts down. A realm-crossing
+        // instanceof once broke it, but only in multi-realm runtimes (jest's ESM
+        // VM contexts, which the repo no longer uses): node and vitest are
+        // single-realm, so this guards the close code, not that case.
+        const wss = new WebSocketServer({ port: 0 })
+        onTestFinished(() => closeWebSocketServer(wss))
+        await once(wss, 'listening')
+        const { port } = wss.address() as AddressInfo
+        let serverSaw: number | undefined
+        wss.on('connection', (s) => {
+          s.on('close', (c) => {
+            serverSaw = c
+          })
+        })
+        const ac = new AbortController()
+        const sub = new Subscription({
+          service: `ws://localhost:${port}`,
+          method: 'io.example.streamOne',
+          signal: ac.signal,
+          validate: (o) => o,
+        })
+        const consume = (async () => {
+          try {
+            for await (const _ of sub) {
+              /* silent server */
+            }
+          } catch {
+            /* abort */
+          }
+        })()
+        await new Promise((r) => setTimeout(r, 300))
+        ac.abort()
+        await consume
+        for (let i = 0; i < 40 && serverSaw === undefined; i++) {
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        expect(serverSaw).toBe(1000)
+      }, 20000)
+
+      it('pings a silent server, so a dead connection is detected', async () => {
+        // The previous client started a heartbeat unconditionally and no caller
+        // ever passed the option, so an opt-in default silently removed
+        // dead-connection detection everywhere: a black-holed TCP connection
+        // parks forever with no error and no reconnect.
+        //
+        // A short interval is passed here to keep the test quick; the wiring it
+        // exercises is the same one that carries the 10s default.
+        const wss = new WebSocketServer({ port: 0 })
+        onTestFinished(() => closeWebSocketServer(wss))
+        await once(wss, 'listening')
+        const { port: silentPort } = wss.address() as AddressInfo
+
+        let pings = 0
+        wss.on('connection', (socket) => {
+          socket.on('ping', () => pings++)
+        })
+
+        const ac = new AbortController()
+        const sub = new Subscription({
+          service: `ws://localhost:${silentPort}`,
+          method: 'io.example.streamOne',
+          heartbeatIntervalMs: 40,
+          signal: ac.signal,
+          validate: (obj) => obj,
+        })
+
+        const consume = (async () => {
+          try {
+            for await (const _ of sub) {
+              // The server never sends: this parks until aborted below.
+            }
+          } catch {
+            // The abort surfaces here; not what this test is about.
+          }
+        })()
+
+        await wait(400)
+        ac.abort(new Error('test cleanup'))
+        await consume
+
+        expect(pings).toBeGreaterThan(0)
+      })
+    })
+
     describe('Subscription consumer', () => {
-      it('receives messages w/ skips', async () => {
+      it('receives messages w/ skips', async ({ port }) => {
         const sub = new Subscription({
           service: `ws://localhost:${port}`,
           method: 'io.example.streamOne',
@@ -315,7 +406,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
         ])
       })
 
-      it('reconnects w/ param update', async () => {
+      it('reconnects w/ param update', async ({ port, server }) => {
         let countdown = 10
         let reconnects = 0
         const sub = new Subscription({
@@ -347,7 +438,7 @@ for (const buildServer of [buildMethodLexicons, buildAddLexicons]) {
         expect(reconnects).toBeGreaterThan(0)
       })
 
-      it('aborts with signal', async () => {
+      it('aborts with signal', async ({ port }) => {
         const abortController = new AbortController()
         const sub = new Subscription({
           service: `ws://localhost:${port}`,

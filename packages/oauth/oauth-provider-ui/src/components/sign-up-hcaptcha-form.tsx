@@ -1,99 +1,73 @@
-import HCaptcha from '@hcaptcha/react-hcaptcha'
-import { ForwardedRef, ReactNode, useCallback, useRef, useState } from 'react'
+import { Trans } from '@lingui/react/macro'
+import { CheckIcon } from 'lucide-react'
+import { useState } from 'react'
 import {
-  FormCardAsync,
-  FormCardAsyncProps,
-} from '#/components/forms/form-card-async.tsx'
-import { useBrowserColorScheme } from '#/hooks/use-browser-color-scheme.ts'
-import { mergeRefs } from '#/lib/ref.ts'
-import { Override } from '#/lib/util.ts'
+  FormShell,
+  type FormShellProps,
+} from '#/components/forms/form-shell.tsx'
+import { HcaptchaChallenge } from '#/components/hcaptcha-challenge.tsx'
+import type { Override } from '#/lib/util'
+
+export type VerifyData = {
+  token: string
+  ekey: string
+}
+
+export type SignUpHcaptchaData = {
+  verify: VerifyData
+}
 
 export type SignUpHcaptchaFormProps = Override<
-  Omit<
-    FormCardAsyncProps,
-    'append' | 'onSubmit' | 'submitLabel' | 'onCancel' | 'cancelLabel'
-  >,
+  FormShellProps<SignUpHcaptchaData>,
   {
     siteKey: string
-
-    token?: string
-    onToken: (token: string, ekey: string) => void
-
-    prevLabel?: ReactNode
-    onPrev?: () => void
-
-    nextLabel?: ReactNode
-    onNext: (signal: AbortSignal) => void | PromiseLike<void>
-
-    ref?: ForwardedRef<HCaptcha>
+    defaultValues?: Partial<SignUpHcaptchaData>
   }
 >
 
 export function SignUpHcaptchaForm({
   siteKey,
-
-  token: tokenInit,
-  onToken,
-
-  prevLabel,
-  onPrev,
-
-  nextLabel,
-  onNext,
-
-  ref,
-
-  // FormCardProps
-  invalid,
+  defaultValues,
+  onValues,
+  handler,
   children,
   ...props
 }: SignUpHcaptchaFormProps) {
-  const captchaRef = useRef<HCaptcha>(null)
-  const theme = useBrowserColorScheme()
-  const [token, setToken] = useState<string | undefined>(tokenInit)
+  const [verifiedOnMount] = useState(defaultValues?.verify != null)
 
-  const onLoad = useCallback(() => {
-    // this reaches out to the hCaptcha JS API and runs the
-    // execute function on it. you can use other functions as
-    // documented here:
-    // https://docs.hcaptcha.com/configuration#jsapi
-    captchaRef.current?.execute()
-  }, [])
-
-  const onVerify = useCallback(
-    (token: string, ekey: string) => {
-      setToken(token)
-      onToken(token, ekey)
-    },
-    [onToken],
-  )
-
-  const doSubmit = useCallback(
-    (signal: AbortSignal) => {
-      if (token) return onNext(signal)
-      else if (captchaRef.current) captchaRef.current.execute()
-      else throw new Error('Unable to load hCaptcha')
-    },
-    [token, onNext],
+  // @NOTE The captcha result is not a form control, so it is held here and
+  // mirrored to the wizard as it arrives rather than read off the element.
+  const [verify, setVerify] = useState<VerifyData | undefined>(
+    defaultValues?.verify,
   )
 
   return (
-    <FormCardAsync
+    <FormShell
       {...props}
-      cancelLabel={prevLabel}
-      onCancel={onPrev}
-      submitLabel={nextLabel}
-      onSubmit={doSubmit}
-      append={children}
-      invalid={invalid || !token}
+      submittable={verify != null}
+      onValues={(_values) => onValues?.({ verify })}
+      handler={(_values, signal) => {
+        // Fool-proofing (should be ensured by "submittable" prop)
+        if (!verify) throw new Error('Verification required')
+        return handler({ verify }, signal)
+      }}
     >
-      <HCaptcha
-        theme={theme}
-        sitekey={siteKey}
-        onLoad={onLoad}
-        onVerify={onVerify}
-        ref={mergeRefs([ref, captchaRef])}
-      />
-    </FormCardAsync>
+      {verifiedOnMount ? (
+        <div className="flex flex-row items-center justify-start gap-2">
+          <CheckIcon className="text-success size-8" />
+          <Trans>Verification successful!</Trans>
+        </div>
+      ) : (
+        <HcaptchaChallenge
+          siteKey={siteKey}
+          onVerify={(token, ekey) => {
+            setVerify({ token, ekey })
+            onValues?.({ verify: { token, ekey } })
+          }}
+        />
+      )}
+
+      {children}
+    </FormShell>
   )
 }

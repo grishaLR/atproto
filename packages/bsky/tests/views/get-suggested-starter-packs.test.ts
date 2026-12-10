@@ -1,64 +1,52 @@
 import { once } from 'node:events'
-import { Server, createServer } from 'node:http'
-import { AddressInfo } from 'node:net'
-import express, { Application } from 'express'
+import { type Server, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import express, { type Application } from 'express'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { describe, expect } from 'vitest'
 import {
-  AppBskyUnspeccedGetSuggestedStarterPacksSkeleton,
-  AtpAgent,
+  type AppBskyUnspeccedGetSuggestedStarterPacksSkeleton,
   ids,
 } from '@atproto/api'
-import { SeedClient, TestNetwork } from '@atproto/dev-env'
-import {
-  StarterPacks,
-  Users,
-  starterPacksSeed,
-} from '../seed/get-suggested-starter-packs'
+import { networkTest } from '../_fixtures.js'
+import { starterPacksSeed } from '../seed/get-suggested-starter-packs.js'
+
+const it = networkTest
+  .extend('mockServer', { scope: 'file' }, async ({}, { onCleanup }) => {
+    await using stack = new AsyncDisposableStack()
+    const mockServer = stack.use(new MockServer())
+    await mockServer.listen()
+    const cleanup = stack.move()
+    onCleanup(() => cleanup.disposeAsync())
+    return mockServer
+  })
+  .extend('networkOptions', { scope: 'file' }, ({ mockServer }) => ({
+    bsky: {
+      irisUrl: mockServer.url,
+      irisApiKey: 'test',
+    },
+  }))
+  // The seed returns the users and starter packs the tests read.
+  .extend('seed', { scope: 'file' }, async ({ network }) =>
+    starterPacksSeed(network.getSeedClient()),
+  )
+  .extend('users', { scope: 'file' }, ({ seed }) => seed.users)
+  .extend('starterpacks', { scope: 'file' }, ({ seed }) => seed.starterpacks)
 
 describe('getSuggestedStarterPacks', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-  let users: Users
-  let mockServer: MockServer
-  let starterpacks: StarterPacks
-
-  beforeAll(async () => {
-    mockServer = new MockServer()
-    await mockServer.listen()
-
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_tests_get_suggested_starter_packs',
-      bsky: {
-        topicsUrl: mockServer.url,
-        topicsApiKey: 'test',
-      },
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
-
-    const result = await starterPacksSeed(sc)
-    users = result.users
-    starterpacks = result.starterpacks
-
-    await network.processAll()
-  })
-
-  afterAll(async () => {
-    await network.close()
-    await mockServer.stop()
-  })
+  it.beforeEach(({ network }) => network.processAll())
 
   describe(`basic handling`, () => {
-    beforeAll(() => {
+    it.beforeAll(({ mockServer, users, starterpacks }) => {
       const pack = Object.values(starterpacks[users.creator.did])[0]
       mockServer.mockedStarterPackUris.set('a', pack.ref.uriStr)
+      return () => {
+        mockServer.mockedStarterPackUris.delete('a')
+      }
     })
 
-    afterAll(() => {
-      mockServer.mockedStarterPackUris.delete('a')
-    })
-
-    it(`returns pack for non-blocking user`, async () => {
+    it(`returns pack for non-blocking user`, async ({ network, users }) => {
+      const agent = network.bsky.getAgent()
       const { data } = await agent.app.bsky.unspecced.getSuggestedStarterPacks(
         undefined,
         {
@@ -72,7 +60,11 @@ describe('getSuggestedStarterPacks', () => {
       expect(sp).toBeDefined()
     })
 
-    it(`does not return pack if creator blocked by viewer`, async () => {
+    it(`does not return pack if creator blocked by viewer`, async ({
+      network,
+      users,
+    }) => {
+      const agent = network.bsky.getAgent()
       const { data } = await agent.app.bsky.unspecced.getSuggestedStarterPacks(
         undefined,
         {
@@ -88,9 +80,10 @@ describe('getSuggestedStarterPacks', () => {
   })
 })
 
-class MockServer {
+class MockServer implements AsyncDisposable {
   app: Application
   server: Server
+  terminator: HttpTerminator
 
   mockedStarterPackUris = new Map<
     string,
@@ -100,6 +93,9 @@ class MockServer {
   constructor() {
     this.app = this.createApp()
     this.server = createServer(this.app)
+    this.terminator = createHttpTerminator({
+      server: this.server,
+    })
   }
 
   async listen(port?: number) {
@@ -108,8 +104,11 @@ class MockServer {
   }
 
   async stop() {
-    this.server.close()
-    await once(this.server, 'close')
+    await this.terminator.terminate()
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.stop()
   }
 
   get url() {

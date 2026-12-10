@@ -1,23 +1,28 @@
 import { createPrivateKey } from 'node:crypto'
-import * as http from 'node:http'
+import { once } from 'node:events'
+import type * as http from 'node:http'
 import * as plcLib from '@did-plc/lib'
-import { HttpTerminator, createHttpTerminator } from 'http-terminator'
+import { secp256k1 } from '@noble/curves/secp256k1'
+import { type HttpTerminator, createHttpTerminator } from 'http-terminator'
 import * as jose from 'jose'
-import KeyEncoder from 'key-encoder'
 import * as ui8 from 'uint8arrays'
 import { AtpAgent } from '@atproto/api'
 import { getVerificationMaterial } from '@atproto/common'
-import { Secp256k1Keypair, randomStr } from '@atproto/crypto'
+import { type Secp256k1Keypair, randomStr } from '@atproto/crypto'
 import { IdResolver, getDidKeyFromMultibase } from '@atproto/identity'
-import { DidString, HandleString } from '@atproto/syntax'
+import { Client } from '@atproto/lex'
+import type { DidString, HandleString } from '@atproto/syntax'
 import {
   AuthRequiredError,
   createServer,
   parseReqNsid,
   verifyJwt as verifyServiceJwt,
 } from '@atproto/xrpc-server'
-import { bearerTokenFromReq, createPublicKeyObject } from '../src/auth-verifier'
-import { com } from '../src/lexicons/index.js'
+import {
+  bearerTokenFromReq,
+  createPublicKeyObject,
+} from '../src/auth-verifier.js'
+import { com, internal } from '../src/lexicons/index.js'
 
 interface Account {
   did: DidString
@@ -44,16 +49,28 @@ export class MockEntryway {
   public serviceDid: string
   public plcRotationKey: Secp256k1Keypair
   public idResolver: IdResolver
+  /** Whether new accounts' genesis ops name a KEM key reserved on the PDS. */
 
-  private server: http.Server
-  private terminator: HttpTerminator
-  private accounts = new Map<string, Account>()
+  get includeKemKey(): boolean {
+    return this.settings.includeKemKey
+  }
+  set includeKemKey(include: boolean) {
+    this.settings.includeKemKey = include
+  }
+
+  protected server: http.Server
+  protected terminator: HttpTerminator
+  protected accounts = new Map<string, Account>()
+  protected plcClient: plcLib.Client
+  protected pdsClient: Client
+  protected adminPassword: string
 
   private constructor(
     server: http.Server,
     terminator: HttpTerminator,
     idResolver: IdResolver,
     opts: MockEntrywayOpts,
+    protected settings: { includeKemKey: boolean },
   ) {
     this.server = server
     this.terminator = terminator
@@ -61,20 +78,35 @@ export class MockEntryway {
     this.serviceDid = opts.serviceDid
     this.plcRotationKey = opts.plcRotationKey
     this.idResolver = idResolver
+    this.plcClient = new plcLib.Client(opts.plcUrl)
+    this.pdsClient = new Client({ service: opts.pdsUrl })
+    this.adminPassword = opts.adminPassword
   }
 
   static async create(opts: MockEntrywayOpts): Promise<MockEntryway> {
-    const keyEncoder = new KeyEncoder('secp256k1')
-    const privateKeyHex = ui8.toString(await opts.jwtSigningKey.export(), 'hex')
-    const privatePem = keyEncoder.encodePrivate(privateKeyHex, 'raw', 'pem')
-    const jwtPrivateKey = createPrivateKey({ format: 'pem', key: privatePem })
+    const privateKeyRaw = await opts.jwtSigningKey.export()
+    const publicKeyRaw = secp256k1.getPublicKey(privateKeyRaw, false)
+    const jwtPrivateKey = createPrivateKey({
+      format: 'jwk',
+      key: {
+        kty: 'EC',
+        crv: 'secp256k1',
+        d: ui8.toString(privateKeyRaw, 'base64url'),
+        x: ui8.toString(publicKeyRaw.subarray(1, 33), 'base64url'),
+        y: ui8.toString(publicKeyRaw.subarray(33, 65), 'base64url'),
+      },
+    })
     const jwtPublicKey = createPublicKeyObject(
       opts.jwtSigningKey.publicKeyStr('hex'),
     )
 
     const plcClient = new plcLib.Client(opts.plcUrl)
     const pdsAgent = new AtpAgent({ service: opts.pdsUrl })
-    const idResolver = new IdResolver({ plcUrl: opts.plcUrl })
+    const pdsClient = new Client({ service: opts.pdsUrl })
+    const idResolver = new IdResolver({
+      plcUrl: opts.plcUrl,
+      fetch: globalThis.fetch,
+    })
 
     const accounts = new Map<string, Account>()
 
@@ -176,6 +208,7 @@ export class MockEntryway {
       return serviceAuth({ req })
     }
 
+    const settings = { includeKemKey: true }
     const server = createServer()
 
     server.add(com.atproto.server.createAccount, {
@@ -187,14 +220,25 @@ export class MockEntryway {
           data: { signingKey },
         } = await pdsAgent.com.atproto.server.reserveSigningKey({})
 
-        // Create PLC operation
-        const plcCreate = await plcLib.createOp({
-          signingKey,
-          rotationKeys: [opts.plcRotationKey.did()],
-          handle,
-          pds: opts.pdsUrl,
-          signer: opts.plcRotationKey,
-        })
+        // Create PLC operation, publishing a KEM key reserved on the PDS
+        const plcCreate = settings.includeKemKey
+          ? await plcLib.createOp({
+              signingKey,
+              kemKey: (
+                await pdsClient.call(com.atproto.server.reserveKemKey, {})
+              ).kemKey,
+              rotationKeys: [opts.plcRotationKey.did()],
+              handle,
+              pds: opts.pdsUrl,
+              signer: opts.plcRotationKey,
+            })
+          : await plcLib.createOp({
+              signingKey,
+              rotationKeys: [opts.plcRotationKey.did()],
+              handle,
+              pds: opts.pdsUrl,
+              signer: opts.plcRotationKey,
+            })
 
         // Create account on PDS (no auth needed — userServiceAuthOptional)
         await pdsAgent.com.atproto.server.createAccount({
@@ -285,33 +329,94 @@ export class MockEntryway {
         }
 
         // Notify PDS via admin endpoint
-        const adminAuth = Buffer.from(`admin:${opts.adminPassword}`).toString(
-          'base64',
-        )
         await pdsAgent.com.atproto.admin.updateAccountHandle(
           { did: targetDid, handle: newHandle },
           {
-            headers: { authorization: `Basic ${adminAuth}` },
+            headers: adminHeaders(opts.adminPassword),
             encoding: 'application/json',
           },
         )
       },
     })
 
+    server.routes.get('/.well-known/atproto-did', (req, res) => {
+      const handle = req.hostname
+      const account = [...accounts.values()].find(
+        (acc) => acc.handle === handle,
+      )
+      if (!account) {
+        res.status(404).send('User not found')
+        return
+      }
+      res.type('text/plain').send(account.did)
+    })
+
     const httpServer = server.listen(opts.port)
+    await once(httpServer, 'listening')
     const terminator = createHttpTerminator({ server: httpServer })
 
-    const instance = new MockEntryway(httpServer, terminator, idResolver, opts)
+    const instance = new MockEntryway(
+      httpServer,
+      terminator,
+      idResolver,
+      opts,
+      settings,
+    )
     instance.accounts = accounts
 
     return instance
+  }
+
+  adminHeaders() {
+    return adminHeaders(this.adminPassword)
+  }
+
+  async prepareSpacesMigration(did: DidString) {
+    return this.pdsClient.call(
+      internal.pds.prepareSpacesMigration,
+      { did },
+      { headers: this.adminHeaders() },
+    )
+  }
+
+  async completeSpacesMigration(did: DidString): Promise<void> {
+    await this.pdsClient.call(
+      internal.pds.completeSpacesMigration,
+      { did },
+      { headers: this.adminHeaders() },
+    )
+  }
+
+  /** Publishes the account's KEM key in PLC, as the entryway does. */
+  async publishKemKey(did: DidString): Promise<string> {
+    const { kemKey } = await this.prepareSpacesMigration(did)
+    await this.plcClient.updateData(did, this.plcRotationKey, (op) => ({
+      ...op,
+      verificationMethods: { ...op.verificationMethods, atproto_kem: kemKey },
+    }))
+    await this.completeSpacesMigration(did)
+    return kemKey
   }
 
   getAccount(did: string): Account | undefined {
     return this.accounts.get(did)
   }
 
+  // e.g. for representing accounts on other pdses behind the entryway
+  addAccount(account: Account): void {
+    this.accounts.set(account.did, account)
+  }
+
   async destroy(): Promise<void> {
     await this.terminator.terminate()
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.destroy()
+  }
+}
+
+const adminHeaders = (adminPassword: string) => {
+  const adminAuth = Buffer.from(`admin:${adminPassword}`).toString('base64')
+  return { authorization: `Basic ${adminAuth}` }
 }

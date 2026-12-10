@@ -1,30 +1,43 @@
-import { AtprotoAudience, isAtprotoAudience } from '@atproto/did'
-import { Nsid, isNsid } from '../lib/nsid.js'
+import {
+  type AtprotoDidRefAbsolute,
+  isAtprotoDidRefAbsolute,
+} from '@atproto/did'
+import { type NsidString, isValidNsid } from '@atproto/syntax'
 import { Parser } from '../lib/parser.js'
-import { ResourcePermission } from '../lib/resource-permission.js'
+import type { ResourcePermission } from '../lib/resource-permission.js'
 import { ScopeStringSyntax } from '../lib/syntax-string.js'
-import { NeRoArray, ScopeSyntax, isScopeStringFor } from '../lib/syntax.js'
+import {
+  type NeRoArray,
+  type ScopeSyntax,
+  isScopeStringFor,
+} from '../lib/syntax.js'
 
-export { type AtprotoAudience, type Nsid, isAtprotoAudience, isNsid }
+export {
+  type AtprotoDidRefAbsolute,
+  type NsidString,
+  isAtprotoDidRefAbsolute,
+  isValidNsid,
+}
 
-export type LxmParam = '*' | Nsid
+export type LxmParam = '*' | NsidString
 export const isLxmParam = (value: unknown): value is LxmParam =>
-  value === '*' || isNsid(value)
-export type AudParam = '*' | AtprotoAudience
+  value === '*' || isValidNsid(value)
+export type AudParam = '*' | AtprotoDidRefAbsolute
 export const isAudParam = (value: unknown): value is AudParam =>
-  value === '*' || isAtprotoAudience(value)
+  value === '*' || isAtprotoDidRefAbsolute(value)
 
 export type RpcPermissionMatch = {
   lxm: string
   aud: string
 }
 
-export class RpcPermission
-  implements ResourcePermission<'rpc', RpcPermissionMatch>
-{
+export class RpcPermission implements ResourcePermission<
+  'rpc',
+  RpcPermissionMatch
+> {
   constructor(
-    public readonly aud: '*' | AtprotoAudience,
-    public readonly lxm: NeRoArray<'*' | Nsid>,
+    public readonly aud: AudParam,
+    public readonly lxm: NeRoArray<LxmParam>,
   ) {}
 
   matches(options: RpcPermissionMatch) {
@@ -49,7 +62,7 @@ export class RpcPermission
         normalize: (value) =>
           value.length > 1 && value.includes('*')
             ? (['*'] as const)
-            : ([...new Set(value)].sort() as [Nsid, ...Nsid[]]),
+            : ([...new Set(value)].sort() as [NsidString, ...NsidString[]]),
       },
       aud: {
         multiple: false,
@@ -78,8 +91,8 @@ export class RpcPermission
 
   static scopeNeededFor(options: RpcPermissionMatch): string {
     return RpcPermission.parser.format({
-      aud: options.aud as AtprotoAudience,
-      lxm: [options.lxm as Nsid],
+      aud: options.aud as AtprotoDidRefAbsolute,
+      lxm: [options.lxm as NsidString],
     })
   }
 }

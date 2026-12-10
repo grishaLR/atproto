@@ -1,36 +1,22 @@
-import { AtUri, AtpAgent, ids } from '@atproto/api'
-import { SeedClient, TestNetwork, basicSeed } from '@atproto/dev-env'
+import { describe, expect } from 'vitest'
+import { AtUri, ids } from '@atproto/api'
+import { postsSeed } from '@atproto/dev-env'
+import { networkTestWithSeed } from '../_fixtures.js'
+
+const it = networkTestWithSeed(async (sc) => {
+  await postsSeed(sc)
+  const { alice, bob, carol } = sc.dids
+  await sc.like(bob, sc.posts[alice][1].ref)
+  await sc.like(bob, sc.posts[alice][2].ref)
+  await sc.like(bob, sc.posts[carol][0].ref)
+})
 
 describe('bsky actor likes feed views', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let pdsAgent: AtpAgent
-  let sc: SeedClient
+  it.beforeEach(({ network }) => network.processAll())
 
-  // account dids, for convenience
-  let alice: string
-  let bob: string
-  let carol: string
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_actor_likes',
-    })
-    agent = network.bsky.getAgent()
-    pdsAgent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await basicSeed(sc)
-    await network.processAll()
-    alice = sc.dids.alice
-    bob = sc.dids.bob
-    carol = sc.dids.carol
-  })
-
-  afterAll(async () => {
-    await network.close()
-  })
-
-  it('returns posts liked by actor', async () => {
+  it('returns posts liked by actor', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const { bob, carol } = sc.dids
     const {
       data: { feed: bobLikes },
     } = await agent.api.app.bsky.feed.getActorLikes(
@@ -58,7 +44,52 @@ describe('bsky actor likes feed views', () => {
     ).rejects.toThrow('Profile not found')
   })
 
-  it('viewer has blocked author of liked post(s)', async () => {
+  it('paginates actor likes and omits the terminal cursor', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.bsky.getAgent()
+    const { bob } = sc.dids
+    const headers = await network.serviceHeaders(
+      bob,
+      ids.AppBskyFeedGetActorLikes,
+    )
+    const first = await agent.api.app.bsky.feed.getActorLikes(
+      { actor: bob, limit: 2 },
+      { headers },
+    )
+    const second = await agent.api.app.bsky.feed.getActorLikes(
+      { actor: bob, limit: 2, cursor: first.data.cursor },
+      { headers },
+    )
+
+    expect(first.data.feed).toHaveLength(2)
+    expect(first.data.cursor).toBeDefined()
+    expect(second.data.feed).toHaveLength(1)
+    expect(second.data.cursor).toBeUndefined()
+
+    const exact = await network.bsky.ctx.dataplane.getActorLikes({
+      actorDid: bob,
+      limit: 3,
+    })
+    const nonterminal = await network.bsky.ctx.dataplane.getActorLikes({
+      actorDid: bob,
+      limit: 2,
+    })
+    expect(exact.likes).toHaveLength(3)
+    expect(exact.cursor).toBe('')
+    expect(nonterminal.likes).toHaveLength(2)
+    expect(nonterminal.cursor).not.toBe('')
+  })
+
+  it('viewer has blocked author of liked post(s)', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
+    const { alice, bob, carol } = sc.dids
+    const olderVisible = await sc.post(carol, 'older visible liked post')
+    await sc.like(bob, olderVisible.ref, {
+      createdAt: '2000-01-01T00:00:00.000Z',
+    })
     const bobBlocksAlice = await pdsAgent.api.app.bsky.graph.block.create(
       {
         repo: bob, // bob blocks alice
@@ -75,7 +106,7 @@ describe('bsky actor likes feed views', () => {
     const {
       data: { feed },
     } = await agent.api.app.bsky.feed.getActorLikes(
-      { actor: sc.accounts[bob].handle },
+      { actor: sc.accounts[bob].handle, limit: 3 },
       {
         headers: await network.serviceHeaders(
           bob,
@@ -84,11 +115,8 @@ describe('bsky actor likes feed views', () => {
       },
     )
 
-    expect(
-      feed.every((item) => {
-        return item.post.author.did !== alice
-      }),
-    ).toBe(true)
+    expect(feed).toHaveLength(2)
+    expect(feed.every((item) => item.post.author.did === carol)).toBe(true)
 
     // unblock
     await pdsAgent.api.app.bsky.graph.block.delete(
@@ -97,7 +125,10 @@ describe('bsky actor likes feed views', () => {
     )
   })
 
-  it('liked post author has blocked viewer', async () => {
+  it('liked post author has blocked viewer', async ({ network, sc }) => {
+    const agent = network.bsky.getAgent()
+    const pdsAgent = network.pds.getAgent()
+    const { alice, bob } = sc.dids
     const aliceBlockBob = await pdsAgent.api.app.bsky.graph.block.create(
       {
         repo: alice, // alice blocks bob

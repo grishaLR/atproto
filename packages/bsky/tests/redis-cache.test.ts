@@ -1,19 +1,16 @@
+import { describe, expect, test } from 'vitest'
 import { wait } from '@atproto/common'
-import { Redis } from '../src/'
-import { ReadThroughCache } from '../src/cache/read-through'
+import { ReadThroughCache } from '../src/cache/read-through.js'
+import { Redis } from '../src/index.js'
+
+const it = test.extend('redis', { scope: 'file' }, ({}, { onCleanup }) => {
+  const redis = new Redis({ host: process.env.REDIS_HOST || '' })
+  onCleanup(() => redis.destroy())
+  return redis
+})
 
 describe('redis cache', () => {
-  let redis: Redis
-
-  beforeAll(async () => {
-    redis = new Redis({ host: process.env.REDIS_HOST || '' })
-  })
-
-  afterAll(async () => {
-    await redis.destroy()
-  })
-
-  it('caches according to namespace', async () => {
+  it('caches according to namespace', async ({ redis }) => {
     const ns1 = redis.withNamespace('ns1')
     const ns2 = redis.withNamespace('ns2')
     await Promise.all([
@@ -48,7 +45,7 @@ describe('redis cache', () => {
     expect(gotMany[2]['key2']).toEqual('f')
   })
 
-  it('caches values when empty', async () => {
+  it('caches values when empty', async ({ redis }) => {
     const vals = {
       '1': 'a',
       '2': 'b',
@@ -84,7 +81,7 @@ describe('redis cache', () => {
     expect(hits).toBe(3)
   })
 
-  it('skips and refreshes cache when requested', async () => {
+  it('skips and refreshes cache when requested', async ({ redis }) => {
     let val = 'a'
     let hits = 0
     const cache = new ReadThroughCache<string>(redis.withNamespace('test2'), {
@@ -115,7 +112,9 @@ describe('redis cache', () => {
     expect(hits).toBe(2)
   })
 
-  it('accurately reports stale entries & refreshes the cache', async () => {
+  it('accurately reports stale entries & refreshes the cache', async ({
+    redis,
+  }) => {
     let val = 'a'
     let hits = 0
     const cache = new ReadThroughCache<string>(redis.withNamespace('test3'), {
@@ -145,7 +144,9 @@ describe('redis cache', () => {
     expect(hits).toEqual(3)
   })
 
-  it('does not return expired dids & refreshes the cache', async () => {
+  it('does not return expired dids & refreshes the cache', async ({
+    redis,
+  }) => {
     let val = 'a'
     let hits = 0
     const cache = new ReadThroughCache<string>(redis.withNamespace('test4'), {
@@ -169,7 +170,7 @@ describe('redis cache', () => {
     expect(hits).toBe(2)
   })
 
-  it('caches negative values', async () => {
+  it('caches negative values', async ({ redis }) => {
     let val: string | null = null
     let hits = 0
     const cache = new ReadThroughCache<string>(redis.withNamespace('test5'), {
@@ -201,7 +202,7 @@ describe('redis cache', () => {
     expect(hits).toEqual(2)
   })
 
-  it('times out and fails open', async () => {
+  it('times out and fails open', async ({ redis }) => {
     let val = 'a'
     let hits = 0
     const cache = new ReadThroughCache<string>(redis.withNamespace('test6'), {

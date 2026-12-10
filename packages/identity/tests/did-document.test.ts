@@ -1,4 +1,5 @@
-import { DidResolver, ensureAtpDocument } from '../src'
+import { describe, expect, it } from 'vitest'
+import { DidResolver, ensureAtpDocument } from '../src/index.js'
 
 describe('did parsing', () => {
   it('throws on bad DID document', async () => {

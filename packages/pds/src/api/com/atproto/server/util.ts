@@ -1,10 +1,19 @@
-import { getPdsEndpoint, getSigningDidKey } from '@atproto/common'
+import type * as plc from '@did-plc/lib'
+import {
+  getPdsEndpoint,
+  getSigningDidKey,
+  getVerificationMaterial,
+} from '@atproto/common'
 import * as crypto from '@atproto/crypto'
-import { DidDocument } from '@atproto/identity'
+import {
+  type DidDocument,
+  type IdResolver,
+  getDidKeyFromMultibase,
+} from '@atproto/identity'
 import { InvalidRequestError } from '@atproto/xrpc-server'
-import { ServerConfig } from '../../../../config'
-import { AppContext } from '../../../../context'
-import { httpLogger } from '../../../../logger'
+import type { ActorStore } from '../../../../actor-store/actor-store.js'
+import type { ServerConfig } from '../../../../config/index.js'
+import { httpLogger } from '../../../../logger.js'
 
 // generate an invite code preceded by the hostname
 // with '.'s replaced by '-'s so it is not mistakable for a link
@@ -29,7 +38,7 @@ export const getRandomToken = () => {
 }
 
 export const safeResolveDidDoc = async (
-  ctx: AppContext,
+  ctx: { idResolver: IdResolver },
   did: string,
   forceRefresh?: boolean,
 ): Promise<DidDocument | undefined> => {
@@ -42,7 +51,7 @@ export const safeResolveDidDoc = async (
 }
 
 export const didDocForSession = async (
-  ctx: AppContext,
+  ctx: { idResolver: IdResolver; cfg: ServerConfig },
   did: string,
   forceRefresh?: boolean,
 ): Promise<DidDocument | undefined> => {
@@ -51,7 +60,13 @@ export const didDocForSession = async (
 }
 
 export const isValidDidDocForService = async (
-  ctx: AppContext,
+  ctx: {
+    plcClient: plc.Client
+    idResolver: IdResolver
+    cfg: ServerConfig
+    plcRotationKey: crypto.Keypair
+    actorStore: ActorStore
+  },
   did: string,
 ): Promise<boolean> => {
   try {
@@ -63,7 +78,13 @@ export const isValidDidDocForService = async (
 }
 
 export const assertValidDidDocumentForService = async (
-  ctx: AppContext,
+  ctx: {
+    plcClient: plc.Client
+    idResolver: IdResolver
+    cfg: ServerConfig
+    plcRotationKey: crypto.Keypair
+    actorStore: ActorStore
+  },
   did: string,
 ) => {
   if (did.startsWith('did:plc')) {
@@ -71,6 +92,7 @@ export const assertValidDidDocumentForService = async (
     await assertValidDocContents(ctx, did, {
       pdsEndpoint: resolved.services['atproto_pds']?.endpoint,
       signingKey: resolved.verificationMethods['atproto'],
+      kemKey: resolved.verificationMethods['atproto_kem'],
       rotationKeys: resolved.rotationKeys,
     })
   } else {
@@ -78,23 +100,38 @@ export const assertValidDidDocumentForService = async (
     if (!resolved) {
       throw new InvalidRequestError('Could not resolve DID')
     }
+    const kemKey = getVerificationMaterial(resolved, 'atproto_kem')
     await assertValidDocContents(ctx, did, {
       pdsEndpoint: getPdsEndpoint(resolved),
       signingKey: getSigningDidKey(resolved),
+      kemKey: kemKey && getDidKeyFromMultibase(kemKey),
+      // @NOTE The backfill cannot publish did:web keys; their owners must do so.
+      allowMissingKemKey:
+        did.startsWith('did:web:') &&
+        !resolved.verificationMethod?.some(
+          ({ id }) => id === '#atproto_kem' || id === `${did}#atproto_kem`,
+        ),
     })
   }
 }
 
 const assertValidDocContents = async (
-  ctx: AppContext,
+  ctx: {
+    cfg: ServerConfig
+    plcRotationKey: crypto.Keypair
+    actorStore: ActorStore
+  },
   did: string,
   contents: {
     signingKey?: string
+    kemKey?: string
+    allowMissingKemKey?: boolean
     pdsEndpoint?: string
     rotationKeys?: string[]
   },
 ) => {
-  const { signingKey, pdsEndpoint, rotationKeys } = contents
+  const { signingKey, kemKey, allowMissingKemKey, pdsEndpoint, rotationKeys } =
+    contents
 
   const plcRotationKey =
     ctx.cfg.entryway?.plcRotationKey ?? ctx.plcRotationKey.did()
@@ -114,6 +151,17 @@ const assertValidDocContents = async (
   if (!signingKey || signingKey !== keypair.did()) {
     throw new InvalidRequestError(
       'DID document verification method does not match expected signing key',
+    )
+  }
+
+  // @TODO An entryway could reserve and publish KEM keys before requiring them here.
+  // @NOTE Until the spaces migration is complete, a held KEM key may not be
+  // published yet: a deactivated account's waits for its activation.
+  if (ctx.cfg.entryway || ctx.cfg.spacesMigration.state !== 'complete') return
+  const kemKeypair = await ctx.actorStore.kemKeypair(did)
+  if (kemKeypair && !allowMissingKemKey && kemKey !== kemKeypair.did()) {
+    throw new InvalidRequestError(
+      'DID document verification method does not match expected KEM key',
     )
   }
 }

@@ -1,21 +1,22 @@
 import assert from 'node:assert'
-import { isHandleString, l } from '@atproto/lex'
-import { AtUri, AtUriString } from '@atproto/syntax'
-import { Server } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import { isHandleString, type l } from '@atproto/lex-schema'
+import { AtUri, type AtUriString } from '@atproto/syntax'
+import type { Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
 import {
   PipethroughUpstreamError,
   computeProxyTo,
-} from '../../../../pipethrough'
+  throwIfLimitExceeded,
+} from '../../../../pipethrough.js'
 import {
-  LocalViewer,
-  MungeFn,
-  RecordDescript,
+  type LocalViewer,
+  type MungeFn,
+  type RecordDescript,
   formatMungedResponse,
   getLocalLag,
   pipethroughReadAfterWrite,
-} from '../../../../read-after-write'
+} from '../../../../read-after-write/index.js'
 
 export default function (server: Server, ctx: AppContext) {
   if (!ctx.bskyAppView) return
@@ -64,17 +65,24 @@ export default function (server: Server, ctx: AppContext) {
           }
           if (uri.hostname !== requester) throw err
 
-          const local = await ctx.actorStore.read(requester, (store) => {
-            const localViewer = ctx.localViewer(store)
-            return readAfterWriteNotFound(
-              ctx,
-              localViewer,
-              params,
-              requester,
-              rev,
-              uri,
-            )
-          })
+          const local = await ctx.actorStore
+            .read(requester, (store) => {
+              const localViewer = ctx.localViewer(store)
+              return readAfterWriteNotFound(
+                ctx,
+                localViewer,
+                params,
+                requester,
+                rev,
+                uri,
+              )
+            })
+            .catch((localErr: unknown) => {
+              // Building the local view can call the AppView, for the post a
+              // quote post quotes.
+              throwIfLimitExceeded(reqCtx.res, localErr)
+              throw localErr
+            })
           if (local === null) {
             throw err
           } else {

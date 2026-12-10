@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { Customization } from '../../customization/customization.js'
-import { AuthorizationResultAuthorizePage } from '../../result/authorization-result-authorize-page.js'
-import { SendWebAppOptions, sendWebAppFactory } from './assets.js'
+import type { Customization } from '../../customization/customization.js'
+import type { AuthorizationResultAuthorize } from '../../result/authorization-result-authorize.js'
+import { type SendWebAppOptions, sendWebAppFactory } from './assets.js'
 
 export function sendAuthorizePageFactory(
   customization: Customization,
@@ -16,7 +16,7 @@ export function sendAuthorizePageFactory(
   return async function sendAuthorizePage(
     req: IncomingMessage,
     res: ServerResponse,
-    data: AuthorizationResultAuthorizePage,
+    data: AuthorizationResultAuthorize,
   ): Promise<void> {
     return sendApp(req, res, {
       data: {
@@ -25,15 +25,17 @@ export function sendAuthorizePageFactory(
 
           clientId: data.client.id,
           clientMetadata: data.client.metadata,
-          clientTrusted: data.client.info.isTrusted,
-          clientFirstParty: data.client.info.isFirstParty,
+          clientTrusted: data.client.isTrusted,
+          clientFirstParty: data.client.isFirstParty,
 
           scope: data.parameters.scope,
           uiLocales: data.parameters.ui_locales,
-          loginHint: data.parameters.login_hint,
+          loginHint: data.loginHint,
           promptMode: data.parameters.prompt,
           permissionSets: Object.fromEntries(data.permissionSets),
-          selectedSub: data.selectedSub,
+          spaces: Object.fromEntries(data.spaces),
+          spaceHandles: Object.fromEntries(data.spaceHandles),
+          selectedDid: data.selectedDid,
         },
         __sessions: data.sessions,
       },

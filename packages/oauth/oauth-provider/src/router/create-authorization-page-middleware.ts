@@ -1,14 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
-  OAuthAuthorizationRequestQuery,
+  type OAuthAuthorizationRequestQuery,
   oauthAuthorizationRequestQuerySchema,
 } from '@atproto/oauth-types'
 import { AuthorizationError } from '../errors/authorization-error.js'
 import { InvalidRequestError } from '../errors/invalid-request-error.js'
 import {
-  Middleware,
+  type Middleware,
   Router,
-  RouterCtx,
+  type RouterCtx,
   getCookie,
   setCookie,
   validateFetchDest,
@@ -17,7 +17,7 @@ import {
   validateOrigin,
   validateReferrer,
 } from '../lib/http/index.js'
-import { SecurityHeadersOptions } from '../lib/http/security-headers.js'
+import type { SecurityHeadersOptions } from '../lib/http/security-headers.js'
 import { formatError } from '../lib/util/error.js'
 import type { Awaitable } from '../lib/util/type.js'
 import { writeFormRedirect } from '../lib/write-form-redirect.js'
@@ -71,9 +71,8 @@ export function createAuthorizationPageMiddleware<
 
       // "same-origin" is required to support the redirect test logic below (as
       // well as refreshing the authorization page).
-
-      // Allow 'same-site' for cases where the PDS and client app share the
-      // same eTLD+1 (e.g. protoimsg.app → pds.protoimsg.app).
+      // "same-site" supports hosting PDS and app on the same site but different
+      // origins (different subdomains).
       validateFetchSite(req, ['same-origin', 'same-site', 'cross-site', 'none'])
       validateFetchMode(req, ['navigate'])
       validateFetchDest(req, ['document'])
@@ -167,6 +166,7 @@ export function createAuthorizationPageMiddleware<
               // @NOTE AuthorizationError thrown here will be caught by the
               // error handler middleware defined below, and cause a redirect
               // back to the client with the error parameters.
+
               if ('request_uri' in query) {
                 // Load and delete the authorization request
                 const requestUri = parseRequestUri(query.request_uri, {
@@ -179,14 +179,38 @@ export function createAuthorizationPageMiddleware<
                 )
                 await server.requestManager.delete(requestUri)
                 throw new AuthorizationError(data.parameters, message)
-              } else if ('request' in query) {
+              } else if (
+                server.metadata.require_pushed_authorization_requests
+              ) {
+                // @NOTE Also refused by server.authorize()
+                throw new InvalidRequestError(
+                  'Pushed authorization request required',
+                )
+              } else {
                 const client = await server.clientManager.getClient(
                   query.client_id,
                 )
-                const parameters = await server.decodeJAR(client, query)
+
+                // Requests passed by value are otherwise rate limited by
+                // server.authorize(), which is not reached here. No device
+                // session exists at this point (see hasSession() above), and
+                // none is created, since this browser does not persist cookies.
+                await server.rateLimitManager.consume('authorization-request', {
+                  kind: 'authorization',
+                  deviceId: null,
+                  deviceMetadata: server.deviceManager.getRequestMetadata(req),
+                  client,
+                })
+
+                // Make sure the redirect_uri matches the client redirect_uris
+                // before attempting to redirect the user.
+                const parameters = client.validateRequest(
+                  'request' in query
+                    ? await server.decodeJAR(client, query)
+                    : query,
+                )
+
                 throw new AuthorizationError(parameters, message)
-              } else {
-                throw new AuthorizationError(query, message)
               }
             }
           }
@@ -268,6 +292,7 @@ function parseOAuthAuthorizationRequestQuery(
   url: URL,
 ): OAuthAuthorizationRequestQuery {
   const query = Object.fromEntries(url.searchParams)
+
   const result = oauthAuthorizationRequestQuerySchema.safeParse(query, {
     path: ['query'],
   })

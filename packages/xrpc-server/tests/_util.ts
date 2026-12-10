@@ -1,44 +1,26 @@
 import { once } from 'node:events'
-import * as http from 'node:http'
+import type * as http from 'node:http'
 import express from 'express'
 import {
-  LexiconDocument,
+  type LexiconDocument,
   LexiconIterableIndexer,
   LexiconSchemaBuilder,
 } from '@atproto/lex-document'
-import { LexiconDoc } from '@atproto/lexicon'
+import type { LexiconDoc } from '@atproto/lexicon'
 import {
   AuthRequiredError,
-  MethodConfigOrHandler,
-  Options,
+  type MethodConfigOrHandler,
+  type Options,
   Server,
-  StreamConfigOrHandler,
-} from '../src'
-
-// @ts-expect-error
-Symbol.asyncDispose ??= Symbol.for('nodejs.asyncDispose')
+  type StreamConfigOrHandler,
+} from '../src/index.js'
 
 export async function createServer({ router }: Server): Promise<http.Server> {
   const app = express()
   app.use(router)
   const httpServer = app.listen(0)
   await once(httpServer, 'listening')
-  // @NOTE Types define `http.Server` as `AsyncDisposable`, but not all
-  // environments seem to support it.
-  if (!(Symbol.asyncDispose in httpServer)) {
-    Object.defineProperty(httpServer, Symbol.asyncDispose, {
-      value: async function (this: http.Server) {
-        return closeServer(this)
-      },
-    })
-  }
   return httpServer
-}
-
-export async function closeServer(httpServer: http.Server) {
-  await new Promise((r) => {
-    httpServer.close(() => r(undefined))
-  })
 }
 
 export function createBasicAuth(allowed: {

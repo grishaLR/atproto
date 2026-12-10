@@ -1,19 +1,14 @@
-import { KeyObject, createPrivateKey } from 'node:crypto'
-import * as http from 'node:http'
-import { AddressInfo } from 'node:net'
+import { type KeyObject, createPrivateKey } from 'node:crypto'
+import { secp256k1 } from '@noble/curves/secp256k1'
 import * as jose from 'jose'
-import KeyEncoder from 'key-encoder'
+import { describe, expect, test } from 'vitest'
 import { MINUTE } from '@atproto/common'
 import { Secp256k1Keypair } from '@atproto/crypto'
-import { LexiconDoc } from '@atproto/lexicon'
+import type { LexiconDoc } from '@atproto/lexicon'
 import { XRPCError, XrpcClient } from '@atproto/xrpc'
-import * as xrpcServer from '../src'
-import {
-  basicAuthHeaders,
-  closeServer,
-  createBasicAuth,
-  createServer,
-} from './_util'
+import * as xrpcServer from '../src/index.js'
+import { serveFixture } from './_fixtures.js'
+import { basicAuthHeaders, createBasicAuth } from './_util.js'
 
 const LEXICONS: LexiconDoc[] = [
   {
@@ -46,33 +41,34 @@ const LEXICONS: LexiconDoc[] = [
   },
 ]
 
-describe('Auth', () => {
-  let s: http.Server
-  const server = xrpcServer.createServer(LEXICONS)
-  server.method('io.example.authTest', {
-    auth: createBasicAuth({ username: 'admin', password: 'password' }),
-    handler: ({ auth }) => {
-      return {
-        encoding: 'application/json',
-        body: {
-          username: auth.credentials.username,
-          original: auth.artifacts.original,
+const it = test
+  .extend(
+    'url',
+    { scope: 'file' },
+    serveFixture(() => {
+      const server = xrpcServer.createServer(LEXICONS)
+      server.method('io.example.authTest', {
+        auth: createBasicAuth({ username: 'admin', password: 'password' }),
+        handler: ({ auth }) => {
+          return {
+            encoding: 'application/json',
+            body: {
+              username: auth.credentials.username,
+              original: auth.artifacts.original,
+            },
+          }
         },
-      }
-    },
-  })
+      })
+      return server
+    }),
+  )
+  .extend(
+    'client',
+    { scope: 'file' },
+    ({ url }) => new XrpcClient(url, LEXICONS),
+  )
 
-  let client: XrpcClient
-  beforeAll(async () => {
-    s = await createServer(server)
-    const { port } = s.address() as AddressInfo
-    client = new XrpcClient(`http://localhost:${port}`, LEXICONS)
-  })
-
-  afterAll(async () => {
-    await closeServer(s)
-  })
-
+describe('Auth', () => {
   it('creates and validates service auth headers', async () => {
     const keypair = await Secp256k1Keypair.create()
     const iss = 'did:example:alice'
@@ -114,7 +110,9 @@ describe('Auth', () => {
     expect(validated.lxm).toEqual(lxm)
   })
 
-  it('fails on bad auth before invalid request payload.', async () => {
+  it('fails on bad auth before invalid request payload.', async ({
+    client,
+  }) => {
     try {
       await client.call(
         'io.example.authTest',
@@ -137,7 +135,9 @@ describe('Auth', () => {
     }
   })
 
-  it('fails on invalid request payload after good auth.', async () => {
+  it('fails on invalid request payload after good auth.', async ({
+    client,
+  }) => {
     try {
       await client.call(
         'io.example.authTest',
@@ -160,7 +160,7 @@ describe('Auth', () => {
     }
   })
 
-  it('succeeds on good auth and payload.', async () => {
+  it('succeeds on good auth and payload.', async ({ client }) => {
     const res = await client.call(
       'io.example.authTest',
       {},
@@ -320,11 +320,15 @@ const createPrivateKeyObject = async (
   privateKey: Secp256k1Keypair,
 ): Promise<KeyObject> => {
   const raw = await privateKey.export()
-  const encoder = new KeyEncoder('secp256k1')
-  const key = encoder.encodePrivate(
-    Buffer.from(raw).toString('hex'),
-    'raw',
-    'pem',
-  )
-  return createPrivateKey({ format: 'pem', key })
+  const pub = secp256k1.getPublicKey(raw, false)
+  return createPrivateKey({
+    format: 'jwk',
+    key: {
+      kty: 'EC',
+      crv: 'secp256k1',
+      d: Buffer.from(raw).toString('base64url'),
+      x: Buffer.from(pub.subarray(1, 33)).toString('base64url'),
+      y: Buffer.from(pub.subarray(33, 65)).toString('base64url'),
+    },
+  })
 }

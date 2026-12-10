@@ -1,11 +1,13 @@
 import { createReadStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
+import { describe, expect, it } from 'vitest'
+import { assetPath } from '@atproto/dev-env'
 import {
-  Options,
+  type Options,
   createImageProcessor,
   createImageUpscaler,
   getInfo,
-} from '../../src/image/sharp'
+} from '../../src/image/sharp.js'
 
 describe('sharp image processor', () => {
   it('scales up to cover.', async () => {
@@ -184,7 +186,7 @@ describe('sharp image processor', () => {
   })
 
   async function processFixture(fixture: string, options: Options) {
-    const image = createReadStream(`../dev-env/assets/${fixture}`)
+    const image = createReadStream(assetPath(fixture))
     const upscaler = createImageUpscaler(options)
     const processor = createImageProcessor(options)
 

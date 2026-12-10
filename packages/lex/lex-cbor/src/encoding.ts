@@ -1,20 +1,16 @@
+import type { DecodeOptions, EncodeOptions } from 'cborg'
 import {
-  DecodeOptions,
-  EncodeOptions,
-  TagDecoder,
   Token,
   Type,
   decode as cborgDecode,
   decodeFirst as cborgDecodeFirst,
   encode as cborgEncode,
 } from 'cborg'
-import { OptionalTypeEncoder } from 'cborg/lib/encode'
-import { Cid, LexValue, decodeCid, ifCid } from '@atproto/lex-data'
+import type { Cid, LexValue } from '@atproto/lex-data'
+import { decodeCid, ifCid } from '@atproto/lex-data'
 
-// @NOTE "cborg" version 4 is required to support multi-decoding via the
-// "decodeFirst" function. However, that version only exposes ES modules.
-// Because this package is using "commonjs", "cborg" will be bundled instead of
-// depending on it directly.
+// @NOTE cborg is an implementation detail of this module and must not leak into
+// the public API
 
 const CID_CBOR_TAG = 42
 
@@ -28,10 +24,10 @@ const CID_CBOR_TAG = 42
  * - `undefined` values are not permitted (undefined object properties will be stripped)
  * - Only safe integer numbers are allowed (no floats or non-integer values)
  */
-export const encodeOptions = Object.freeze<EncodeOptions>({
+const encodeOptions = {
   float64: true,
   ignoreUndefinedProperties: true,
-  typeEncoders: Object.freeze<{ [typeName: string]: OptionalTypeEncoder }>({
+  typeEncoders: {
     Map: (map: Map<unknown, unknown>): null => {
       for (const key of map.keys()) {
         if (typeof key !== 'string') {
@@ -65,14 +61,14 @@ export const encodeOptions = Object.freeze<EncodeOptions>({
         `Non-integer numbers (${num}) are not supported by the AT Data Model`,
       )
     },
-  }),
-})
+  },
+} as const satisfies EncodeOptions
 
 /**
  * Configuration options for CBOR decoding that enforces AT Protocol data model
  * constraints.
  */
-export const decodeOptions = /*#__PURE__*/ Object.freeze<DecodeOptions>({
+const decodeOptions = {
   allowIndefinite: false,
   coerceUndefinedToNull: true,
   allowNaN: false,
@@ -81,18 +77,16 @@ export const decodeOptions = /*#__PURE__*/ Object.freeze<DecodeOptions>({
   strict: true,
   useMaps: false,
   rejectDuplicateMapKeys: true,
-  tags: /*#__PURE__*/ Object.freeze<TagDecoder[]>(
-    /*#__PURE__*/ Object.assign([], {
-      [CID_CBOR_TAG]: (bytes: Uint8Array): Cid => {
-        if (bytes[0] !== 0) {
-          throw new Error('Invalid CID for CBOR tag 42; expected leading 0x00')
-        }
-        const cibBytes = bytes.subarray(1) // ignore leading 0x00
-        return decodeCid(cibBytes)
-      },
-    }),
-  ) as TagDecoder[],
-})
+  tags: /*#__PURE__*/ Object.assign([], {
+    [CID_CBOR_TAG]: (bytes: Uint8Array): Cid => {
+      if (bytes[0] !== 0) {
+        throw new Error('Invalid CID for CBOR tag 42; expected leading 0x00')
+      }
+      const cibBytes = bytes.subarray(1) // ignore leading 0x00
+      return decodeCid(cibBytes)
+    },
+  }),
+} as const satisfies DecodeOptions
 
 /**
  * Encodes a LexValue to CBOR bytes using the AT Protocol data model (DRISL format).
@@ -116,8 +110,10 @@ export const decodeOptions = /*#__PURE__*/ Object.freeze<DecodeOptions>({
  * })
  * ```
  */
-export function encode<T extends LexValue = LexValue>(data: T): Uint8Array {
-  return cborgEncode(data, encodeOptions)
+export function encode<T extends LexValue = LexValue>(
+  data: T,
+): Uint8Array<ArrayBuffer> {
+  return cborgEncode(data, encodeOptions) as Uint8Array<ArrayBuffer>
 }
 
 /**

@@ -1,25 +1,20 @@
-import { AppBskyActorSearchActors, AtpAgent, ids } from '@atproto/api'
+import { describe, expect } from 'vitest'
+import { type AppBskyActorSearchActors, ids } from '@atproto/api'
 import { wait } from '@atproto/common'
-import { SeedClient, TestNetwork, usersBulkSeed } from '@atproto/dev-env'
-import { forSnapshot, paginateAll, stripViewer } from '../_util'
+import { usersBulkSeed } from '@atproto/dev-env'
+import { usersTest } from '../_fixtures.js'
+import { forSnapshot, paginateAll, stripViewer } from '../_util.js'
 
-// @NOTE skipped to help with CI failures
-// The search code is not used in production & we should switch it out for tests on the search proxy interface
-describe.skip('pds actor search views', () => {
-  let network: TestNetwork
-  let agent: AtpAgent
-  let sc: SeedClient
-  let headers: { [s: string]: string }
-
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'bsky_views_actor_search',
-    })
-    agent = network.bsky.getAgent()
-    sc = network.getSeedClient()
+const it = usersTest.extend(
+  'bulk',
+  { scope: 'file' },
+  async ({ createNetwork }) => {
+    const network = await createNetwork()
+    const sc = network.getSeedClient()
 
     await wait(50) // allow pending sub to be established
-    await network.bsky.sub.destroy()
+    await network.processAll()
+    await network.bsky.sub.stop()
     await usersBulkSeed(sc)
 
     // Skip did/handle resolution for expediency
@@ -39,21 +34,33 @@ describe.skip('pds actor search views', () => {
 
     // Process remaining profiles
     await network.bsky.sub.restart()
-    await network.processAll(50000)
-    headers = await network.serviceHeaders(
-      Object.values(sc.dids)[0],
-      ids.AppBskyActorSearchActorsTypeahead,
-    )
-  })
+    return {
+      network,
+      sc,
+      agent: network.bsky.getAgent(),
+      headers: await network.serviceHeaders(
+        Object.values(sc.dids)[0],
+        ids.AppBskyActorSearchActors,
+      ),
+      headersTypeahead: await network.serviceHeaders(
+        Object.values(sc.dids)[0],
+        ids.AppBskyActorSearchActorsTypeahead,
+      ),
+    }
+  },
+)
 
-  afterAll(async () => {
-    await network.close()
-  })
+// @NOTE skipped to help with CI failures
+// The search code is not used in production & we should switch it out for tests on the search proxy interface
+describe.skip('pds actor search views', () => {
+  it.beforeEach(({ bulk }) => bulk.network.processAll(50_000), 50_100)
 
-  it('typeahead gives relevant results', async () => {
+  it('typeahead gives relevant results', async ({
+    bulk: { agent, headersTypeahead },
+  }) => {
     const result = await agent.api.app.bsky.actor.searchActorsTypeahead(
       { term: 'car' },
-      { headers },
+      { headers: headersTypeahead },
     )
 
     const handles = result.data.actors.map((u) => u.handle)
@@ -88,26 +95,30 @@ describe.skip('pds actor search views', () => {
     expect(forSnapshot(sorted)).toMatchSnapshot()
   })
 
-  it('typeahead gives empty result set when provided empty term', async () => {
+  it('typeahead gives empty result set when provided empty term', async ({
+    bulk: { agent, headersTypeahead },
+  }) => {
     const result = await agent.api.app.bsky.actor.searchActorsTypeahead(
       { term: '' },
-      { headers },
+      { headers: headersTypeahead },
     )
 
     expect(result.data.actors).toEqual([])
   })
 
-  it('typeahead applies limit', async () => {
+  it('typeahead applies limit', async ({
+    bulk: { agent, headersTypeahead },
+  }) => {
     const full = await agent.api.app.bsky.actor.searchActorsTypeahead(
       { term: 'p' },
-      { headers },
+      { headers: headersTypeahead },
     )
 
     expect(full.data.actors.length).toBeGreaterThan(5)
 
     const limited = await agent.api.app.bsky.actor.searchActorsTypeahead(
       { term: 'p', limit: 5 },
-      { headers },
+      { headers: headersTypeahead },
     )
 
     // @NOTE it's expected that searchActorsTypeahead doesn't have stable pagination
@@ -125,11 +136,13 @@ describe.skip('pds actor search views', () => {
     )
   })
 
-  it('typeahead gives results unauthed', async () => {
+  it('typeahead gives results unauthed', async ({
+    bulk: { agent, headersTypeahead },
+  }) => {
     const { data: authed } =
       await agent.api.app.bsky.actor.searchActorsTypeahead(
         { term: 'car' },
-        { headers },
+        { headers: headersTypeahead },
       )
     const { data: unauthed } =
       await agent.api.app.bsky.actor.searchActorsTypeahead({
@@ -139,7 +152,7 @@ describe.skip('pds actor search views', () => {
     expect(unauthed.actors).toEqual(authed.actors.map(stripViewer))
   })
 
-  it('search gives relevant results', async () => {
+  it('search gives relevant results', async ({ bulk: { agent, headers } }) => {
     const result = await agent.api.app.bsky.actor.searchActors(
       { term: 'car' },
       { headers },
@@ -177,7 +190,9 @@ describe.skip('pds actor search views', () => {
     expect(forSnapshot(sorted)).toMatchSnapshot()
   })
 
-  it('search gives empty result set when provided empty term', async () => {
+  it('search gives empty result set when provided empty term', async ({
+    bulk: { agent, headers },
+  }) => {
     const result = await agent.api.app.bsky.actor.searchActors(
       { term: '' },
       { headers },
@@ -186,7 +201,7 @@ describe.skip('pds actor search views', () => {
     expect(result.data.actors).toEqual([])
   })
 
-  it('paginates', async () => {
+  it('paginates', async ({ bulk: { agent, headers } }) => {
     const results = (results: AppBskyActorSearchActors.OutputSchema[]) =>
       results.flatMap((res) => res.actors)
     const paginator = async (cursor?: string) => {
@@ -217,7 +232,7 @@ describe.skip('pds actor search views', () => {
     expect(sortedPaginated).toEqual(sortedFull)
   })
 
-  it('search handles bad input', async () => {
+  it('search handles bad input', async ({ bulk: { agent, headers } }) => {
     // Mostly for sqlite's benefit, since it uses LIKE and these are special characters that will
     // get stripped. This input triggers a special case where there are no "safe" words for sqlite to search on.
     const result = await agent.api.app.bsky.actor.searchActors(
@@ -228,7 +243,7 @@ describe.skip('pds actor search views', () => {
     expect(result.data.actors).toEqual([])
   })
 
-  it('search gives results unauthed', async () => {
+  it('search gives results unauthed', async ({ bulk: { agent, headers } }) => {
     const { data: authed } = await agent.api.app.bsky.actor.searchActors(
       { term: 'car' },
       { headers },
@@ -240,17 +255,74 @@ describe.skip('pds actor search views', () => {
     expect(unauthed.actors).toEqual(authed.actors.map(stripViewer))
   })
 
-  it('search blocks by actor takedown', async () => {
+  it('search blocks by actor takedown', async ({
+    bulk: { agent, headersTypeahead, network, sc },
+  }) => {
     await network.bsky.server.ctx.dataplane.takedownActor({
       did: sc.dids['cara-wiegand69.test'],
     })
     const result = await agent.api.app.bsky.actor.searchActorsTypeahead(
       { term: 'car' },
-      { headers },
+      { headers: headersTypeahead },
     )
     const handles = result.data.actors.map((u) => u.handle)
     expect(handles).toContain('carlos6.test')
     expect(handles).toContain('carolina-mcderm77.test')
     expect(handles).not.toContain('cara-wiegand69.test')
+  })
+})
+
+describe('actor search pagination', () => {
+  it.beforeEach(({ network }) => network.processAll())
+
+  it('serves a page short of the limit after filtering actors, and returns a cursor only when more actors are available', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.bsky.getAgent()
+    const full = await network.bsky.ctx.dataplane.searchActors({
+      term: '.test',
+      limit: 100,
+    })
+    expect(full.dids.length).toBeGreaterThan(2)
+
+    const exact = await network.bsky.ctx.dataplane.searchActors({
+      term: '.test',
+      limit: full.dids.length,
+    })
+    expect(exact.dids).toHaveLength(full.dids.length)
+    expect(exact.cursor).toBe('')
+
+    const over = await network.bsky.ctx.dataplane.searchActors({
+      term: '.test',
+      limit: full.dids.length - 1,
+    })
+    expect(over.dids).toHaveLength(full.dids.length - 1)
+    expect(over.cursor).not.toBe('')
+
+    const headers = await network.serviceHeaders(
+      sc.dids.alice,
+      ids.AppBskyActorSearchActors,
+    )
+    const terminal = await agent.app.bsky.actor.searchActors(
+      { term: '.test', limit: full.dids.length },
+      { headers },
+    )
+    expect(terminal.data.actors).toHaveLength(full.dids.length)
+    expect(terminal.data.cursor).toBeUndefined()
+
+    // Taking down the head actor leaves one of the two requested, which is
+    // already half of the limit, so the page is served as is.
+    await network.bsky.ctx.dataplane.takedownActor({ did: full.dids[0] })
+    const short = await agent.app.bsky.actor.searchActors(
+      { term: '.test', limit: 2 },
+      { headers },
+    )
+    expect(short.data.actors).toHaveLength(1)
+    expect(short.data.actors.map((actor) => actor.did)).not.toContain(
+      full.dids[0],
+    )
+    expect(short.data.cursor).toBeDefined()
+    await network.bsky.ctx.dataplane.untakedownActor({ did: full.dids[0] })
   })
 })

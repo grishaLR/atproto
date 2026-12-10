@@ -1,8 +1,8 @@
-import { Database, Migrator } from '../../db'
-import migrations from './migrations'
-import { DidCacheSchema } from './schema'
+import { Database, Migrator } from '../../db/index.js'
+import migrations from './migrations.js'
+import type { DidCacheSchema } from './schema.js'
 
-export * from './schema'
+export * from './schema.js'
 
 export type DidCacheDb = Database<DidCacheSchema>
 
@@ -11,8 +11,8 @@ export const getDb = (
   disableWalAutoCheckpoint = false,
 ): DidCacheDb => {
   const pragmas: Record<string, string> = disableWalAutoCheckpoint
-    ? { wal_autocheckpoint: '0' }
-    : {}
+    ? { wal_autocheckpoint: '0', synchronous: 'NORMAL' }
+    : { synchronous: 'NORMAL' }
   return Database.sqlite(location, { pragmas })
 }
 

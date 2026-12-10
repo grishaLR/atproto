@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Did, didSchema } from './did.js'
+import { type Did, didSchema } from './did.js'
 import { isFragment } from './lib/uri.js'
 
 /**
@@ -45,6 +45,8 @@ const didVerificationMethodSchema = z.object({
   publicKeyJwk: z.record(z.string(), z.unknown()).optional(),
   publicKeyMultibase: z.string().optional(),
 })
+
+export type DidVerificationMethod = z.infer<typeof didVerificationMethodSchema>
 
 /**
  * The value of the id property MUST be a URI conforming to [RFC3986]. A

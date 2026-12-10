@@ -1,18 +1,19 @@
-import express from 'express'
-import { LexValue, l } from '@atproto/lex'
-import { lexParse } from '@atproto/lex-json'
-import {
+import type express from 'express'
+import type { LexValue } from '@atproto/lex-data'
+import { lexParseJsonBytes } from '@atproto/lex-json'
+import { type DidString, l } from '@atproto/lex-schema'
+import type {
   HandlerPipeThrough,
   HandlerPipeThroughBuffer,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../context'
-import { readStickyLogger as log } from '../logger'
+import type { AppContext } from '../context.js'
+import { readStickyLogger as log } from '../logger.js'
 import {
   asPipeThroughBuffer,
   isJsonContentType,
   pipethrough,
-} from '../pipethrough'
-import { HandlerResponse, LocalRecords, MungeFn } from './types'
+} from '../pipethrough.js'
+import type { HandlerResponse, LocalRecords, MungeFn } from './types.js'
 
 export const getLocalLag = (local: LocalRecords): number | undefined => {
   let oldest: string | undefined = local.profile?.indexedAt
@@ -38,7 +39,7 @@ export const pipethroughReadAfterWrite = async <
   HandlerResponse<l.InferMethodOutputBody<M>> | HandlerPipeThrough
 > => {
   const { req, auth } = reqCtx
-  const requester = auth.credentials.did
+  const requester = auth.credentials.did as DidString
   const method = l.getMain(ns)
 
   const streamRes = await pipethrough(ctx, req, { iss: requester })
@@ -61,9 +62,12 @@ export const pipethroughReadAfterWrite = async <
       const local = await store.record.getRecordsSinceRev(rev)
       if (local.count === 0) return streamRes
 
-      const { buffer } = (bufferRes = await asPipeThroughBuffer(streamRes))
+      const { buffer } = (bufferRes = await asPipeThroughBuffer(
+        streamRes,
+        ctx.cfg.proxy.maxResponseSize,
+      ))
 
-      const lex = lexParse(buffer.toString('utf8'), { strict: false })
+      const lex = lexParseJsonBytes(buffer, { strict: false })
 
       const result = method.output.schema.safeValidate(lex, { strict: false })
 

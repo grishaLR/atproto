@@ -1,6 +1,6 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import { Infer, UnknownString } from '../core.js'
-import { StringSchemaOptions, string } from './string.js'
+import type { Infer, UnknownString } from '../core.js'
+import { type StringSchemaOptions, string } from './string.js'
 import { token } from './token.js'
 import { withDefault } from './with-default.js'
 
@@ -369,6 +369,15 @@ describe('StringSchema', () => {
       expect(result.success).toBe(true)
     })
 
+    it('accepts space URIs', () => {
+      const space = 'at:space/did:plc:abc123/com.example.group/default'
+      expect(schema.safeParse(space).success).toBe(true)
+      expect(
+        schema.safeParse(`${space}/did:plc:user1/app.bsky.feed.post/xyz`)
+          .success,
+      ).toBe(true)
+    })
+
     it('rejects invalid AT URI', () => {
       const result = schema.safeParse('https://example.com')
       expect(result.success).toBe(false)
@@ -376,6 +385,24 @@ describe('StringSchema', () => {
 
     it('rejects plain strings', () => {
       const result = schema.safeParse('not an at-uri')
+      expect(result.success).toBe(false)
+    })
+  })
+
+  describe('format: space-ref', () => {
+    const schema = string({ format: 'space-ref' })
+
+    it('accepts a space ref', () => {
+      const result = schema.safeParse(
+        'at:space/did:plc:abc123/com.example.group/default',
+      )
+      expect(result.success).toBe(true)
+    })
+
+    it('rejects a record URI within a space', () => {
+      const result = schema.safeParse(
+        'at:space/did:plc:abc123/com.example.group/default/did:plc:user1/app.bsky.feed.post/3jzfcijpj2z2a',
+      )
       expect(result.success).toBe(false)
     })
   })
@@ -513,6 +540,34 @@ describe('StringSchema', () => {
     it('rejects invalid language code', () => {
       const result = schema.safeParse('not valid')
       expect(result.success).toBe(false)
+    })
+
+    it('rejects tags with duplicate variant subtags (RFC 5646 §4.1)', () => {
+      const result = schema.safeParse('de-DE-1901-1901')
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects tags with duplicate extension singletons (RFC 5646 §4.1)', () => {
+      const result = schema.safeParse('en-a-foo-a-bar')
+      expect(result.success).toBe(false)
+    })
+
+    describe('loose validation', () => {
+      it('accepts tags with duplicate variant subtags', () => {
+        const result = schema.safeParse('de-DE-1901-1901', { strict: false })
+        expect(result.success).toBe(true)
+      })
+
+      it('accepts tags with duplicate extension singletons', () => {
+        const result = schema.safeParse('en-a-foo-a-bar', { strict: false })
+        expect(result.success).toBe(true)
+      })
+
+      it('still rejects syntactically invalid strings', () => {
+        expect(schema.safeParse('not valid', { strict: false }).success).toBe(
+          false,
+        )
+      })
     })
   })
 
@@ -673,6 +728,26 @@ describe('StringSchema', () => {
       const result = schema.safeParse('👨‍👩‍👧‍👦')
       expect(result.success).toBe(true)
     })
+
+    it('accepts surrogate pairs', () => {
+      expect(string().matches('\ud83d\ude00')).toBe(true)
+    })
+
+    it.each([
+      ['a lone high surrogate', 'a\ud83d'],
+      ['a lone low surrogate', '\ude00a'],
+      ['reversed surrogates', '\ude00\ud83d'],
+      ['two high surrogates', '\ud83d\ud83d'],
+    ])('rejects %s', (_, value) => {
+      expect(string().safeParse(value)).toMatchObject({
+        success: false,
+        reason: {
+          issues: [
+            { code: 'custom', message: 'String contains a lone surrogate' },
+          ],
+        },
+      })
+    })
   })
 
   describe('knownValues option', () => {
@@ -725,10 +800,10 @@ describe('StringSchema', () => {
   })
 
   it('properly types knownValues in parameters', () => {
-    const schema = string({
+    const _schema = string({
       knownValues: ['active', 'inactive'],
     })
-    type SchemaType = Infer<typeof schema>
+    type SchemaType = Infer<typeof _schema>
     expectTypeOf<{
       foo: SchemaType
     }>().toMatchObjectType<{
@@ -752,8 +827,8 @@ describe('StringSchema', () => {
   })
 
   it('type string<any>() as string', () => {
-    const schema = string<any>()
-    type SchemaType = Infer<typeof schema>
+    const _schema = string<any>()
+    type SchemaType = Infer<typeof _schema>
     expectTypeOf<{
       foo: SchemaType
     }>().toMatchObjectType<{
@@ -762,8 +837,8 @@ describe('StringSchema', () => {
   })
 
   it('type string<StringSchemaOptions>({}) as string', () => {
-    const schema = string<StringSchemaOptions>({})
-    type SchemaType = Infer<typeof schema>
+    const _schema = string<StringSchemaOptions>({})
+    type SchemaType = Infer<typeof _schema>
     expectTypeOf<{
       foo: SchemaType
     }>().toMatchObjectType<{

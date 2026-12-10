@@ -1,14 +1,20 @@
 import {
-  AtpAgent,
-  ToolsOzoneModerationDefs,
-  ToolsOzoneModerationEmitEvent as EmitModerationEvent,
-  ToolsOzoneModerationQueryEvents as QueryModerationEvents,
-  ToolsOzoneModerationQueryStatuses as QueryModerationStatuses,
-  ToolsOzoneReportQueryReports as QueryModerationReports,
-  ToolsOzoneSettingRemoveOptions,
-  ToolsOzoneSettingUpsertOption,
+  type $Typed,
+  type AtpAgent,
+  type ChatBskyConvoDefs,
+  type ComAtprotoAdminDefs,
+  type ComAtprotoRepoStrongRef,
+  type ToolsOzoneModerationDefs,
+  type ToolsOzoneModerationEmitEvent as EmitModerationEvent,
+  type ToolsOzoneModerationEmitEvents as EmitModerationEvents,
+  ToolsOzoneModerationGetReporterStats as _GetReporterStats, // includes types for getReporterStats()
+  type ToolsOzoneModerationQueryEvents as QueryModerationEvents,
+  type ToolsOzoneModerationQueryStatuses as QueryModerationStatuses,
+  type ToolsOzoneReportQueryReports as QueryModerationReports,
+  type ToolsOzoneSettingRemoveOptions,
+  type ToolsOzoneSettingUpsertOption,
 } from '@atproto/api'
-import { TestOzone } from './ozone'
+import type { TestOzone } from './ozone.js'
 
 type TakeActionInput = EmitModerationEvent.InputSchema
 type QueryStatusesParams = QueryModerationStatuses.QueryParams
@@ -84,7 +90,12 @@ export class ModeratorClient {
   async emitEvent(
     opts: {
       event: TakeActionInput['event']
-      subject: TakeActionInput['subject']
+      subject:
+        | $Typed<ComAtprotoAdminDefs.RepoRef>
+        | $Typed<ComAtprotoRepoStrongRef.Main>
+        | $Typed<ChatBskyConvoDefs.MessageRef>
+        | $Typed<ChatBskyConvoDefs.ConvoRef>
+        | { $type: string }
       subjectBlobCids?: TakeActionInput['subjectBlobCids']
       reason?: string
       createdBy?: string
@@ -118,6 +129,25 @@ export class ModeratorClient {
         encoding: 'application/json',
         headers: await this.ozone.modHeaders(
           'tools.ozone.moderation.emitEvent',
+          role,
+        ),
+      },
+    )
+    return result.data
+  }
+
+  async emitEvents(
+    input: Omit<EmitModerationEvents.InputSchema, 'createdBy'> & {
+      createdBy?: string
+    },
+    role?: ModLevel,
+  ) {
+    const result = await this.agent.tools.ozone.moderation.emitEvents(
+      { ...input, createdBy: input.createdBy ?? 'did:example:admin' },
+      {
+        encoding: 'application/json',
+        headers: await this.ozone.modHeaders(
+          'tools.ozone.moderation.emitEvents',
           role,
         ),
       },
@@ -164,7 +194,12 @@ export class ModeratorClient {
 
   async performTakedown(
     opts: {
-      subject: TakeActionInput['subject']
+      subject:
+        | $Typed<ComAtprotoAdminDefs.RepoRef>
+        | $Typed<ComAtprotoRepoStrongRef.Main>
+        | $Typed<ChatBskyConvoDefs.MessageRef>
+        | $Typed<ChatBskyConvoDefs.ConvoRef>
+        | { $type: string }
       subjectBlobCids?: TakeActionInput['subjectBlobCids']
       durationInHours?: number
       acknowledgeAccountSubjects?: boolean

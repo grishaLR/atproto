@@ -1,7 +1,14 @@
 import assert from 'node:assert'
 import { CID } from 'multiformats/cid'
-import { LexiconDoc, Lexicons, parseLexiconDoc } from '../src/index'
-import LexiconDocs from './_scaffolds/lexicons'
+import { describe, expect, it } from 'vitest'
+import {
+  BlobRef,
+  type LexiconDoc,
+  Lexicons,
+  lexiconDoc,
+  parseLexiconDoc,
+} from '../src/index.js'
+import LexiconDocs from './_scaffolds/lexicons.js'
 
 describe('Lexicons collection', () => {
   const lex = new Lexicons(LexiconDocs)
@@ -117,6 +124,34 @@ describe('General validation', () => {
       parseLexiconDoc(schema)
     }).not.toThrow()
   })
+  it('safeParse returns validation errors for invalid user types', () => {
+    const schema = {
+      lexicon: 1,
+      id: 'blog.pckt.block.horizontalRule',
+      description:
+        'Horizontal line that visually separates sections of content.',
+      defs: {
+        main: {
+          type: 'object',
+        },
+      },
+    }
+
+    expect(() => lexiconDoc.safeParse(schema)).not.toThrow()
+
+    const result = lexiconDoc.safeParse(schema)
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: ['defs', 'main', 'properties'],
+            message: 'Required',
+          }),
+        ]),
+      )
+    }
+  })
   it('fails lexicon parsing when uri is invalid', () => {
     const schema: LexiconDoc = {
       lexicon: 1,
@@ -225,8 +260,8 @@ describe('General validation', () => {
         test: 123,
       },
     })
-    expect(result.success).toBeFalsy()
-    expect(result['error']?.message).toBe('Object/union/test must be a string')
+    assert(!result.success)
+    expect(result.error.message).toBe('Object/union/test must be a string')
 
     result = lexicon.validate('com.example.testImplicitMain', {
       union: {
@@ -234,8 +269,8 @@ describe('General validation', () => {
         test: 123,
       },
     })
-    expect(result.success).toBeFalsy()
-    expect(result['error']?.message).toBe('Object/union/test must be a string')
+    assert(!result.success)
+    expect(result.error.message).toBe('Object/union/test must be a string')
 
     result = lexicon.validate('com.example.testExplicitMain', {
       union: {
@@ -243,8 +278,8 @@ describe('General validation', () => {
         test: 123,
       },
     })
-    expect(result.success).toBeFalsy()
-    expect(result['error']?.message).toBe('Object/union/test must be a string')
+    assert(!result.success)
+    expect(result.error.message).toBe('Object/union/test must be a string')
 
     result = lexicon.validate('com.example.testExplicitMain', {
       union: {
@@ -252,8 +287,8 @@ describe('General validation', () => {
         test: 123,
       },
     })
-    expect(result.success).toBeFalsy()
-    expect(result['error']?.message).toBe('Object/union/test must be a string')
+    assert(!result.success)
+    expect(result.error.message).toBe('Object/union/test must be a string')
   })
 })
 
@@ -949,12 +984,32 @@ describe('Record validation', () => {
       $type: 'com.example.atUri',
       atUri: 'at://did:web:example.com/com.example.test/self',
     })
+    lex.assertValidRecord('com.example.atUri', {
+      $type: 'com.example.atUri',
+      atUri:
+        'at:space/did:plc:12345678abcdefghijklmnop/com.example.group/default/did:web:example.com/com.example.test/self',
+    })
     expect(() =>
       lex.assertValidRecord('com.example.atUri', {
         $type: 'com.example.atUri',
         atUri: 'http://not-atproto.com',
       }),
     ).toThrow('Record/atUri must be a valid at-uri')
+  })
+
+  it('Applies space-ref formatting constraint', () => {
+    lex.assertValidRecord('com.example.spaceRef', {
+      $type: 'com.example.spaceRef',
+      space:
+        'at:space/did:plc:12345678abcdefghijklmnop/com.example.group/default',
+    })
+    expect(() =>
+      lex.assertValidRecord('com.example.spaceRef', {
+        $type: 'com.example.spaceRef',
+        space:
+          'at:space/did:plc:12345678abcdefghijklmnop/com.example.group/default/did:plc:12345678abcdefghijklmnoq/com.example.test/self',
+      }),
+    ).toThrow('Record/space must be a valid space ref')
   })
 
   it('Applies did formatting constraint', () => {
@@ -1064,6 +1119,25 @@ describe('Record validation', () => {
         cid: 'abapsdofiuwrpoiasdfuaspdfoiu',
       }),
     ).toThrow('Record/cid must be a cid string')
+  })
+
+  it('Rejects oversized cid strings without decoding them', () => {
+    // base58btc decoding is quadratic in the input length, so this would take
+    // seconds to decode if the length were not checked first.
+    const start = performance.now()
+    expect(() =>
+      lex.assertValidRecord('com.example.cid', {
+        $type: 'com.example.cid',
+        cid: 'Qm' + 'a'.repeat(200_000),
+      }),
+    ).toThrow('Record/cid must be a cid string')
+    expect(() =>
+      BlobRef.fromJsonRef({
+        cid: 'Qm' + 'a'.repeat(200_000),
+        mimeType: 'image/jpeg',
+      }),
+    ).toThrow('CID string too long')
+    expect(performance.now() - start).toBeLessThan(100)
   })
 
   it('Applies language formatting constraint', () => {
@@ -1239,5 +1313,38 @@ describe('XRPC output validation', () => {
     expect(() =>
       lex.assertValidXrpcOutput('com.example.procedure', {}),
     ).toThrow('Output must have the property "object"')
+  })
+})
+
+describe('Space definitions', () => {
+  const spaceDoc = (defs: Record<string, unknown>) => ({
+    lexicon: 1,
+    id: 'com.example.group',
+    defs,
+  })
+  const space = (fields: Record<string, unknown> = {}) => ({
+    type: 'space',
+    key: 'any',
+    collections: ['com.example.post'],
+    ...fields,
+  })
+
+  it('accepts a space with or without a title', () => {
+    expect(() =>
+      parseLexiconDoc(spaceDoc({ main: space({ title: 'Group' }) })),
+    ).not.toThrow()
+    expect(() => parseLexiconDoc(spaceDoc({ main: space() }))).not.toThrow()
+  })
+
+  it('rejects an empty title', () => {
+    expect(() =>
+      parseLexiconDoc(spaceDoc({ main: space({ title: '' }) })),
+    ).toThrow('String must contain at least 1 character(s)')
+  })
+
+  it('must be the main definition', () => {
+    expect(() => parseLexiconDoc(spaceDoc({ other: space() }))).toThrow(
+      'spaces, procedures, queries, and subscriptions must be the main definition',
+    )
   })
 })

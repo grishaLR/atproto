@@ -1,59 +1,38 @@
-import { EventEmitter, once } from 'node:events'
-import Mail from 'nodemailer/lib/mailer'
+import { describe, expect, vi } from 'vitest'
 import {
-  AtpAgent,
   ComAtprotoServerConfirmEmail,
   ComAtprotoServerUpdateEmail,
 } from '@atproto/api'
-import { SeedClient, TestNetworkNoAppView } from '@atproto/dev-env'
-import { ServerMailer } from '../src/mailer'
-import userSeed from './seeds/users'
+import { noAppViewTestWithSeed } from './_fixtures.js'
+import userSeed from './seeds/users.js'
+
+const it = noAppViewTestWithSeed(userSeed)
+  .extend(
+    'sendMailMock',
+    { scope: 'file', auto: true },
+    ({ network }, { onCleanup }) => {
+      const sendMailMock = vi
+        .spyOn(network.pds.ctx.mailer.transporter, 'sendMail')
+        .mockImplementation(async () => {})
+      onCleanup(() => sendMailMock.mockRestore())
+      return sendMailMock
+    },
+  )
+  .extend(
+    'tokens',
+    { scope: 'file' },
+    () => ({}) as { confirmToken: string; updateToken: string },
+  )
 
 describe('email confirmation', () => {
-  let network: TestNetworkNoAppView
-  let agent: AtpAgent
-  let sc: SeedClient
-
-  let mailer: ServerMailer
-  const mailCatcher = new EventEmitter()
-  let _origSendMail
-
-  let alice
-
-  beforeAll(async () => {
-    network = await TestNetworkNoAppView.create({
-      dbPostgresSchema: 'email_confirmation',
-    })
-    // @ts-expect-error Error due to circular dependency with the dev-env package
-    mailer = network.pds.ctx.mailer
-    agent = network.pds.getAgent()
-    sc = network.getSeedClient()
-    await userSeed(sc)
-    alice = sc.accounts[sc.dids.alice]
-
-    // Catch emails for use in tests
-    _origSendMail = mailer.transporter.sendMail
-    mailer.transporter.sendMail = async (opts) => {
-      const result = await _origSendMail.call(mailer.transporter, opts)
-      mailCatcher.emit('mail', opts)
-      return result
-    }
+  it.beforeEach(async ({ sendMailMock }) => {
+    // Catch-all: never actually send, but keep recording calls for assertions.
+    sendMailMock.mockClear()
   })
 
-  afterAll(async () => {
-    mailer.transporter.sendMail = _origSendMail
-    await network.close()
-  })
-
-  const getMailFrom = async (promise): Promise<Mail.Options> => {
-    const result = await Promise.all([once(mailCatcher, 'mail'), promise])
-    return result[0][0]
-  }
-
-  const getTokenFromMail = (mail: Mail.Options) =>
-    mail.html?.toString().match(/>([a-z0-9]{5}-[a-z0-9]{5})</i)?.[1]
-
-  it('starts a user out unverified', async () => {
+  it('starts a user out unverified', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
     const session = await agent.api.com.atproto.server.getSession(
       {},
       { headers: sc.getHeaders(alice.did) },
@@ -61,7 +40,12 @@ describe('email confirmation', () => {
     expect(session.data.emailConfirmed).toEqual(false)
   })
 
-  it('allows email update without token when unverified', async () => {
+  it('allows email update without token when unverified', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
     const res = await agent.api.com.atproto.server.requestEmailUpdate(
       undefined,
       { headers: sc.getHeaders(alice.did) },
@@ -80,24 +64,45 @@ describe('email confirmation', () => {
     )
     expect(session.data.email).toEqual('new-alice@example.com')
     expect(session.data.emailConfirmed).toEqual(false)
-    alice.email = session.data.email
+    alice.email = session.data.email!
   })
 
-  let confirmToken
+  it('requests email confirmation', async ({
+    network,
+    sc,
+    sendMailMock,
+    tokens,
+  }) => {
+    const ctx = network.pds.ctx
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    using sendConfirmEmailMock = vi.spyOn(ctx.mailer, 'sendConfirmEmail')
 
-  it('requests email confirmation', async () => {
-    const mail = await getMailFrom(
-      agent.api.com.atproto.server.requestEmailConfirmation(undefined, {
-        headers: sc.getHeaders(alice.did),
-      }),
-    )
+    await agent.api.com.atproto.server.requestEmailConfirmation(undefined, {
+      headers: sc.getHeaders(alice.did),
+    })
+
+    expect(sendConfirmEmailMock).toHaveBeenCalledTimes(1)
+    expect(sendMailMock).toHaveBeenCalledTimes(1)
+    const [params] = sendConfirmEmailMock.mock.lastCall!
+    expect(params).toEqual({
+      token: expect.any(String),
+    })
+
+    const [mail] = sendMailMock.mock.lastCall!
     expect(mail.to).toEqual(alice.email)
+    expect(mail.subject).toBe(
+      `Your Development PDS email confirmation code is ${params.token}`,
+    )
     expect(mail.html).toContain('Confirm your email')
-    confirmToken = getTokenFromMail(mail)
-    expect(confirmToken).toBeDefined()
+    tokens.confirmToken = params.token
+
+    expect(tokens.confirmToken).toBeDefined()
   })
 
-  it('fails email confirmation with a bad token', async () => {
+  it('fails email confirmation with a bad token', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
     const attempt = agent.api.com.atproto.server.confirmEmail(
       {
         email: alice.email,
@@ -110,7 +115,14 @@ describe('email confirmation', () => {
     )
   })
 
-  it('fails email confirmation with a bad token', async () => {
+  it('fails email confirmation with a bad token', async ({
+    network,
+    sc,
+    tokens,
+  }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    const { confirmToken } = tokens
     const attempt = agent.api.com.atproto.server.confirmEmail(
       {
         email: 'fake-alice@example.com',
@@ -123,7 +135,10 @@ describe('email confirmation', () => {
     )
   })
 
-  it('confirms email', async () => {
+  it('confirms email', async ({ network, sc, tokens }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    const { confirmToken } = tokens
     await agent.api.com.atproto.server.confirmEmail(
       {
         email: alice.email,
@@ -138,7 +153,12 @@ describe('email confirmation', () => {
     expect(session.data.emailConfirmed).toBe(true)
   })
 
-  it('disallows email update without token when verified', async () => {
+  it('disallows email update without token when verified', async ({
+    network,
+    sc,
+  }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
     const attempt = agent.api.com.atproto.server.updateEmail(
       {
         email: 'new-alice-2@example.com',
@@ -150,26 +170,40 @@ describe('email confirmation', () => {
     )
   })
 
-  let updateToken
+  it('requests email update', async ({ network, sc, sendMailMock, tokens }) => {
+    const ctx = network.pds.ctx
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    using sendUpdateEmailMock = vi.spyOn(ctx.mailer, 'sendUpdateEmail')
 
-  it('requests email update', async () => {
-    const reqUpdate = async () => {
-      const res = await agent.api.com.atproto.server.requestEmailUpdate(
-        undefined,
-        {
-          headers: sc.getHeaders(alice.did),
-        },
-      )
-      expect(res.data.tokenRequired).toBe(true)
-    }
-    const mail = await getMailFrom(reqUpdate())
+    const res = await agent.api.com.atproto.server.requestEmailUpdate(
+      undefined,
+      {
+        headers: sc.getHeaders(alice.did),
+      },
+    )
+    expect(res.data.tokenRequired).toBe(true)
+    expect(sendUpdateEmailMock).toHaveBeenCalledTimes(1)
+    expect(sendMailMock).toHaveBeenCalledTimes(1)
+    const [params] = sendUpdateEmailMock.mock.lastCall!
+    expect(params).toEqual({
+      token: expect.any(String),
+    })
+    const [mail] = sendMailMock.mock.lastCall!
     expect(mail.to).toEqual(alice.email)
+    expect(mail.subject).toBe(
+      `Your Development PDS email update code is ${params.token}`,
+    )
     expect(mail.html).toContain('Update your email')
-    updateToken = getTokenFromMail(mail)
-    expect(updateToken).toBeDefined()
+
+    tokens.updateToken = params.token
+
+    expect(tokens.updateToken).toBeDefined()
   })
 
-  it('fails email update with a bad token', async () => {
+  it('fails email update with a bad token', async ({ network, sc }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
     const attempt = agent.api.com.atproto.server.updateEmail(
       {
         email: 'new-alice-2@example.com',
@@ -182,7 +216,14 @@ describe('email confirmation', () => {
     )
   })
 
-  it('fails email update with a badly formatted email', async () => {
+  it('fails email update with a badly formatted email', async ({
+    network,
+    sc,
+    tokens,
+  }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    const { updateToken } = tokens
     const attempt = agent.api.com.atproto.server.updateEmail(
       {
         email: 'bad-email@disposeamail.com',
@@ -195,7 +236,14 @@ describe('email confirmation', () => {
     )
   })
 
-  it('fails email update with in-use email', async () => {
+  it('fails email update with in-use email', async ({
+    network,
+    sc,
+    tokens,
+  }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    const { updateToken } = tokens
     const attempt = agent.api.com.atproto.server.updateEmail(
       {
         email: 'bob@test.com',
@@ -208,7 +256,10 @@ describe('email confirmation', () => {
     )
   })
 
-  it('updates email', async () => {
+  it('updates email', async ({ network, sc, tokens }) => {
+    const agent = network.pds.getAgent()
+    const alice = sc.accounts[sc.dids.alice]
+    const { updateToken } = tokens
     await agent.api.com.atproto.server.updateEmail(
       {
         email: 'new-alice-2@example.com',

@@ -1,6 +1,9 @@
 import * as uint8arrays from 'uint8arrays'
-import { P256Keypair, Secp256k1Keypair } from '../src'
-import * as did from '../src/did'
+import { describe, expect, it } from 'vitest'
+import * as did from '../src/did.js'
+import { P256Keypair, Secp256k1Keypair } from '../src/index.js'
+import { decompressPubkey as p256Decompress } from '../src/p256/encoding.js'
+import { decompressPubkey as secp256k1Decompress } from '../src/secp256k1/encoding.js'
 
 describe('secp256k1 did:key', () => {
   it('derives the correct DID from the privatekey', async () => {
@@ -18,7 +21,12 @@ describe('secp256k1 did:key', () => {
       expect(didKey).toEqual(vector.id)
       const { jwtAlg, keyBytes } = did.parseDidKey(didKey)
       expect(jwtAlg).toBe('ES256K')
-      expect(uint8arrays.equals(keyBytes, keypair.publicKeyBytes())).toBeTruthy
+      expect(
+        uint8arrays.equals(
+          keyBytes,
+          secp256k1Decompress(keypair.publicKeyBytes()),
+        ),
+      ).toBeTruthy()
     }
   })
 })
@@ -41,8 +49,45 @@ describe('P-256 did:key', () => {
       expect(didKey).toEqual(vector.id)
       const { jwtAlg, keyBytes } = did.parseDidKey(didKey)
       expect(jwtAlg).toBe('ES256')
-      expect(uint8arrays.equals(keyBytes, keypair.publicKeyBytes())).toBeTruthy
+      expect(
+        uint8arrays.equals(keyBytes, p256Decompress(keypair.publicKeyBytes())),
+      ).toBeTruthy()
     }
+  })
+})
+
+describe('formatDidVerificationMethod', () => {
+  // Keys from signature-fixtures.json.
+  const p256DidKey = 'did:key:zDnaembgSGUhZULN2Caob4HLJPaxBh92N7rtH21TErzqf8HQo'
+  const k256DidKey = 'did:key:zQ3shqwJEJyMBsBXCWyCBpUBMqxcon9oHB7mCvx4sSpMdLJwc'
+
+  it.each([
+    {
+      type: 'EcdsaSecp256r1VerificationKey2019',
+      publicKeyMultibase: 'zxdM8dSstjrpZaRUwBmDvjGXweKuEMVN95A9oJBFjkWMh',
+      didKey: p256DidKey,
+    },
+    {
+      type: 'EcdsaSecp256k1VerificationKey2019',
+      publicKeyMultibase: 'z25z9DTpsiYYJKGsWmSPJK2NFN8PcJtZig12K59UgW7q5t',
+      didKey: k256DidKey,
+    },
+    {
+      type: 'Multikey',
+      publicKeyMultibase: p256DidKey.slice('did:key:'.length),
+      didKey: p256DidKey,
+    },
+  ])('formats a $type key as a did:key', ({ didKey, ...key }) => {
+    expect(did.formatDidVerificationMethod(key)).toBe(didKey)
+  })
+
+  it('rejects an unsupported verification method type', () => {
+    expect(() =>
+      did.formatDidVerificationMethod({
+        type: 'JsonWebKey2020',
+        publicKeyMultibase: p256DidKey.slice('did:key:'.length),
+      }),
+    ).toThrow('Unsupported verification method type: JsonWebKey2020')
   })
 })
 

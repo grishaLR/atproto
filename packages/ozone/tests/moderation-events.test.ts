@@ -1,85 +1,91 @@
 import assert from 'node:assert'
 import EventEmitter, { once } from 'node:events'
-import { ToolsOzoneModerationDefs } from '@atproto/api'
+import { describe, expect } from 'vitest'
 import {
-  ModeratorClient,
-  SeedClient,
-  TestNetwork,
-  basicSeed,
-} from '@atproto/dev-env'
-import { isRepoRef } from '../src/lexicon/types/com/atproto/admin/defs'
-import {
-  REASONAPPEAL,
-  REASONMISLEADING,
-  REASONSPAM,
-} from '../src/lexicon/types/com/atproto/moderation/defs'
-import { isMain as isStrongRef } from '../src/lexicon/types/com/atproto/repo/strongRef'
-import { forSnapshot } from './_util'
+  ComAtprotoAdminDefs,
+  ComAtprotoModerationDefs,
+  ComAtprotoRepoStrongRef,
+  ToolsOzoneModerationDefs,
+} from '@atproto/api'
+import { postsSeed } from '@atproto/dev-env'
+import { ozoneTestWithSeed } from './_fixtures.js'
+import { forSnapshot } from './_util.js'
 
-describe('moderation-events', () => {
-  let network: TestNetwork
-  let sc: SeedClient
-  let modClient: ModeratorClient
-
-  const seedEvents = async () => {
-    const bobsAccount = {
-      $type: 'com.atproto.admin.defs#repoRef',
-      did: sc.dids.bob,
-    }
-    const alicesAccount = {
-      $type: 'com.atproto.admin.defs#repoRef',
-      did: sc.dids.alice,
-    }
-    const bobsPost = {
-      $type: 'com.atproto.repo.strongRef',
-      uri: sc.posts[sc.dids.bob][0].ref.uriStr,
-      cid: sc.posts[sc.dids.bob][0].ref.cidStr,
-    }
-    const alicesPost = {
-      $type: 'com.atproto.repo.strongRef',
-      uri: sc.posts[sc.dids.alice][0].ref.uriStr,
-      cid: sc.posts[sc.dids.alice][0].ref.cidStr,
-    }
-
-    for (let i = 0; i < 4; i++) {
-      await sc.createReport({
-        reasonType: i % 2 ? REASONSPAM : REASONMISLEADING,
-        reason: 'X',
-        //   Report bob's account by alice and vice versa
-        subject: i % 2 ? bobsAccount : alicesAccount,
-        reportedBy: i % 2 ? sc.dids.alice : sc.dids.bob,
-      })
-      await sc.createReport({
-        reasonType: REASONSPAM,
-        reason: 'X',
-        //   Report bob's post by alice and vice versa
-        subject: i % 2 ? bobsPost : alicesPost,
-        reportedBy: i % 2 ? sc.dids.alice : sc.dids.bob,
-      })
-    }
+const it = ozoneTestWithSeed(async (sc) => {
+  await postsSeed(sc)
+  await sc.network.processAll()
+  const bobsAccount = {
+    $type: 'com.atproto.admin.defs#repoRef',
+    did: sc.dids.bob,
+  }
+  const alicesAccount = {
+    $type: 'com.atproto.admin.defs#repoRef',
+    did: sc.dids.alice,
+  }
+  const bobsPost = {
+    $type: 'com.atproto.repo.strongRef',
+    uri: sc.posts[sc.dids.bob][0].ref.uriStr,
+    cid: sc.posts[sc.dids.bob][0].ref.cidStr,
+  }
+  const alicesPost = {
+    $type: 'com.atproto.repo.strongRef',
+    uri: sc.posts[sc.dids.alice][0].ref.uriStr,
+    cid: sc.posts[sc.dids.alice][0].ref.cidStr,
   }
 
-  beforeAll(async () => {
-    network = await TestNetwork.create({
-      dbPostgresSchema: 'ozone_moderation_events',
+  for (let i = 0; i < 4; i++) {
+    await sc.createReport({
+      reasonType:
+        i % 2
+          ? ComAtprotoModerationDefs.REASONSPAM
+          : ComAtprotoModerationDefs.REASONMISLEADING,
+      reason: 'X',
+      //   Report bob's account by alice and vice versa
+      subject: i % 2 ? bobsAccount : alicesAccount,
+      reportedBy: i % 2 ? sc.dids.alice : sc.dids.bob,
     })
-    sc = network.getSeedClient()
-    modClient = network.ozone.getModClient()
-    await basicSeed(sc)
-    await network.processAll()
-    await seedEvents()
-  })
+    await sc.createReport({
+      reasonType: ComAtprotoModerationDefs.REASONSPAM,
+      reason: 'X',
+      //   Report bob's post by alice and vice versa
+      subject: i % 2 ? bobsPost : alicesPost,
+      reportedBy: i % 2 ? sc.dids.alice : sc.dids.bob,
+    })
+  }
+}).extend(
+  'getMailFrom',
+  { scope: 'file' },
+  async ({ network }, { onCleanup }) => {
+    const mailCatcher = new EventEmitter()
+    const getMailFrom = async (
+      promise,
+    ): Promise<{ to: string; subject: string; from: string }> => {
+      const result = await Promise.all([once(mailCatcher, 'mail'), promise])
+      return result[0][0]
+    }
+    const mailer = network.pds.ctx.moderationMailer
+    // Catch emails for use in tests
+    const sendMailOriginal = mailer.transporter.sendMail
+    mailer.transporter.sendMail = async (opts) => {
+      const result = await sendMailOriginal.call(mailer.transporter, opts)
+      mailCatcher.emit('mail', opts)
+      return result
+    }
+    onCleanup(() => {
+      mailer.transporter.sendMail = sendMailOriginal
+    })
+    return getMailFrom
+  },
+)
 
-  beforeEach(async () => {
+describe('moderation-events', () => {
+  it.beforeEach(async ({ network }) => {
     await network.processAll()
-  })
-
-  afterAll(async () => {
-    await network.close()
   })
 
   describe('query events', () => {
-    it('returns all events for record or repo', async () => {
+    it('returns all events for record or repo', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const [bobsEvents, alicesPostEvents] = await Promise.all([
         modClient.queryEvents({
           subject: sc.dids.bob,
@@ -93,7 +99,8 @@ describe('moderation-events', () => {
       expect(forSnapshot(alicesPostEvents.events)).toMatchSnapshot()
     })
 
-    it('filters events by types', async () => {
+    it('filters events by types', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const alicesAccount = {
         $type: 'com.atproto.admin.defs#repoRef',
         did: sc.dids.alice,
@@ -136,7 +143,8 @@ describe('moderation-events', () => {
       ).toEqual(4)
     })
 
-    it('returns events for all content by user', async () => {
+    it('returns events for all content by user', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const [forAccount, forPost] = await Promise.all([
         modClient.queryEvents({
           subject: sc.dids.bob,
@@ -155,7 +163,11 @@ describe('moderation-events', () => {
       )
     })
 
-    it('returns paginated list of events with cursor', async () => {
+    it('returns paginated list of events with cursor', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const allEvents = await modClient.queryEvents({
         subject: sc.dids.bob,
         includeAllUserRecords: true,
@@ -197,21 +209,48 @@ describe('moderation-events', () => {
       )
     })
 
-    it('returns report events matching reportType filters', async () => {
+    it('returns report events matching reportType filters', async ({
+      network,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const [spamEvents, misleadingEvents] = await Promise.all([
         modClient.queryEvents({
-          reportTypes: [REASONSPAM],
+          reportTypes: [ComAtprotoModerationDefs.REASONSPAM],
         }),
         modClient.queryEvents({
-          reportTypes: [REASONMISLEADING, REASONAPPEAL],
+          reportTypes: [
+            ComAtprotoModerationDefs.REASONMISLEADING,
+            ComAtprotoModerationDefs.REASONAPPEAL,
+          ],
         }),
       ])
 
-      expect(misleadingEvents.events.length).toEqual(2)
+      // Verify all spam events have the correct report type
       expect(spamEvents.events.length).toEqual(6)
+      spamEvents.events.forEach((event) => {
+        expect(event.event.$type).toEqual(
+          'tools.ozone.moderation.defs#modEventReport',
+        )
+        expect((event.event as any).reportType).toEqual(
+          ComAtprotoModerationDefs.REASONSPAM,
+        )
+      })
+
+      // Verify all misleading events have one of the correct report types
+      expect(misleadingEvents.events.length).toEqual(2)
+      misleadingEvents.events.forEach((event) => {
+        expect(event.event.$type).toEqual(
+          'tools.ozone.moderation.defs#modEventReport',
+        )
+        expect([
+          ComAtprotoModerationDefs.REASONMISLEADING,
+          ComAtprotoModerationDefs.REASONAPPEAL,
+        ]).toContain((event.event as any).reportType)
+      })
     })
 
-    it('returns events matching keyword in comment', async () => {
+    it('returns events matching keyword in comment', async ({ network }) => {
+      const modClient = network.ozone.getModClient()
       const [eventsWithX, eventsWithTest, eventsWithComment] =
         await Promise.all([
           modClient.queryEvents({
@@ -230,9 +269,13 @@ describe('moderation-events', () => {
       expect(eventsWithComment.events.length).toEqual(10)
     })
 
-    it('returns events matching multiple keywords in comment', async () => {
+    it('returns events matching multiple keywords in comment', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       await sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         reason: 'november rain',
         subject: {
           $type: 'com.atproto.admin.defs#repoRef',
@@ -241,7 +284,7 @@ describe('moderation-events', () => {
         reportedBy: sc.dids.bob,
       })
       await sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         reason: 'rainy days feel lazy',
         subject: {
           $type: 'com.atproto.admin.defs#repoRef',
@@ -270,7 +313,11 @@ describe('moderation-events', () => {
       expect(forSnapshot(extraSpaces.events)).toMatchSnapshot()
     })
 
-    it('returns events matching filter params for labels', async () => {
+    it('returns events matching filter params for labels', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const [negatedLabelEvent, createdLabelEvent] = await Promise.all([
         modClient.emitEvent({
           event: {
@@ -323,7 +370,11 @@ describe('moderation-events', () => {
       expect(createdLabelEvent.id).toEqual(withOneLabel.events[0].id)
       expect(negatedLabelEvent.id).toEqual(withoutOneLabel.events[0].id)
     })
-    it('returns events matching filter params for tags', async () => {
+    it('returns events matching filter params for tags', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const tagEvent = async ({
         add,
         remove,
@@ -368,7 +419,8 @@ describe('moderation-events', () => {
       expect(addAndRemoveEvent.event.remove).toEqual(['L2'])
     })
 
-    it('returns events for specified collections', async () => {
+    it('returns events for specified collections', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const sp = await sc.createStarterPack(
         sc.dids.alice,
         "alice's about to get blocked starter pack",
@@ -376,7 +428,7 @@ describe('moderation-events', () => {
         [],
       )
       await sc.createReport({
-        reasonType: REASONSPAM,
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
         reason: 'X',
         subject: {
           $type: 'com.atproto.repo.strongRef',
@@ -414,13 +466,21 @@ describe('moderation-events', () => {
       ])
 
       expect(onlyStarterPackReports.events.length).toEqual(1)
-      assert(isStrongRef(onlyStarterPackReports.events[0].subject))
+      assert(
+        ComAtprotoRepoStrongRef.isMain(
+          onlyStarterPackReports.events[0].subject,
+        ),
+      )
       expect(onlyStarterPackReports.events[0].subject.uri).toContain(
         'app.bsky.graph.starterpack',
       )
 
       expect(onlyAlicesStarterPackReports.events.length).toEqual(1)
-      assert(isStrongRef(onlyAlicesStarterPackReports.events[0].subject))
+      assert(
+        ComAtprotoRepoStrongRef.isMain(
+          onlyAlicesStarterPackReports.events[0].subject,
+        ),
+      )
       expect(onlyAlicesStarterPackReports.events[0].subject.uri).toContain(
         sp.uriStr,
       )
@@ -428,7 +488,8 @@ describe('moderation-events', () => {
       expect(onlyPostReports.events.length).toEqual(4)
     })
 
-    it('returns events for account or records', async () => {
+    it('returns events for account or records', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const [onlyAccountReports, onlyRecordReports, onlyReportsOnBobsAccount] =
         await Promise.all([
           modClient.queryEvents({
@@ -447,26 +508,31 @@ describe('moderation-events', () => {
         ])
 
       assert(
-        onlyAccountReports.events.every((e) => !isStrongRef(e.subject)),
+        onlyAccountReports.events.every(
+          (e) => !ComAtprotoRepoStrongRef.isMain(e.subject),
+        ),
         'only account reports are returned, no event has a uri',
       )
 
       assert(
         onlyRecordReports.events.every(
-          (e) => isStrongRef(e.subject) && e.subject.uri,
+          (e) => ComAtprotoRepoStrongRef.isMain(e.subject) && e.subject.uri,
         ),
         'only record reports are returned, all events have a uri',
       )
 
       assert(
         onlyReportsOnBobsAccount.events.every(
-          (e) => isRepoRef(e.subject) && e.subject.did === sc.dids.bob,
+          (e) =>
+            ComAtprotoAdminDefs.isRepoRef(e.subject) &&
+            e.subject.did === sc.dids.bob,
         ),
         "only bob's account reports are returned, no events have a URI even though the subjectType is record",
       )
     })
 
-    it('queries events by creator', async () => {
+    it('queries events by creator', async ({ network }) => {
+      const modClient = network.ozone.getModClient()
       const now = new Date()
       const startDate = new Date(now.getTime() - 24 * 60 * 60 * 1000) // 1 day ago
       const endDate = new Date(now.getTime() + 24 * 60 * 60 * 1000) // 1 day from now
@@ -501,17 +567,113 @@ describe('moderation-events', () => {
         expect(event.createdBy).toEqual(network.ozone.moderatorAccnt.did)
       })
     })
+
+    it('queries events by conversation', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
+      const convoId1 = 'conversation-123'
+      const convoId2 = 'conversation-456'
+
+      // create reports
+      await sc.createReport({
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
+        reason: 'spam in convo 1',
+        subject: {
+          $type: 'chat.bsky.convo.defs#convoRef',
+          did: sc.dids.carol,
+          convoId: convoId1,
+        },
+        reportedBy: sc.dids.alice,
+      })
+      await sc.createReport({
+        reasonType: ComAtprotoModerationDefs.REASONMISLEADING,
+        reason: 'misleading in convo 1',
+        subject: {
+          $type: 'chat.bsky.convo.defs#convoRef',
+          did: sc.dids.carol,
+          convoId: convoId1,
+        },
+        reportedBy: sc.dids.bob,
+      })
+      await sc.createReport({
+        reasonType: ComAtprotoModerationDefs.REASONSPAM,
+        reason: 'spam in convo 2',
+        subject: {
+          $type: 'chat.bsky.convo.defs#convoRef',
+          did: sc.dids.carol,
+          convoId: convoId2,
+        },
+        reportedBy: sc.dids.alice,
+      })
+
+      // Query events (filter by report type since auto-tagging creates extra events)
+      const convo1Events = await modClient.queryEvents({
+        subject: `at://${sc.dids.carol}/chat.bsky.convo/${convoId1}`,
+        includeAllUserRecords: false,
+        types: ['tools.ozone.moderation.defs#modEventReport'],
+      })
+      const convo2Events = await modClient.queryEvents({
+        subject: `at://${sc.dids.carol}/chat.bsky.convo/${convoId2}`,
+        includeAllUserRecords: false,
+        types: ['tools.ozone.moderation.defs#modEventReport'],
+      })
+
+      // Verify conversation 1 events are correct
+      expect(convo1Events.events.length).toBeGreaterThan(0)
+      convo1Events.events.forEach((e) => {
+        // All events should be conversation refs
+        expect(e.subject.$type).toEqual('chat.bsky.convo.defs#convoRef')
+        // All events should be for conversation 1
+        const subject = e.subject as any
+        expect(subject.convoId).toEqual(convoId1)
+        expect(subject.did).toEqual(sc.dids.carol)
+        // All events should be reports
+        expect(e.event.$type).toEqual(
+          'tools.ozone.moderation.defs#modEventReport',
+        )
+      })
+      // Verify we got both reports we created
+      const convo1Comments = convo1Events.events.map(
+        (e) => (e.event as any).comment,
+      )
+      expect(convo1Comments).toContain('spam in convo 1')
+      expect(convo1Comments).toContain('misleading in convo 1')
+
+      // Verify conversation 2 events are correct
+      expect(convo2Events.events.length).toBeGreaterThan(0)
+      convo2Events.events.forEach((e) => {
+        // All events should be conversation refs
+        expect(e.subject.$type).toEqual('chat.bsky.convo.defs#convoRef')
+        // All events should be for conversation 2
+        const subject = e.subject as any
+        expect(subject.convoId).toEqual(convoId2)
+        expect(subject.did).toEqual(sc.dids.carol)
+        // All events should be reports
+        expect(e.event.$type).toEqual(
+          'tools.ozone.moderation.defs#modEventReport',
+        )
+      })
+      // Verify we got the report we created
+      const convo2Comments = convo2Events.events.map(
+        (e) => (e.event as any).comment,
+      )
+      expect(convo2Comments).toContain('spam in convo 2')
+    })
   })
 
   describe('get event', () => {
-    it('gets an event by specific id', async () => {
+    it('gets an event by specific id', async ({ network }) => {
+      const modClient = network.ozone.getModClient()
       const data = await modClient.getEvent(1)
       expect(forSnapshot(data)).toMatchSnapshot()
     })
   })
 
   describe('deduping by external id', () => {
-    it('fails on events with duplicate external id', async () => {
+    it('fails on events with duplicate external id', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const externalId = 'external-id-1'
       await modClient.emitEvent({
         event: {
@@ -547,7 +709,8 @@ describe('moderation-events', () => {
   })
 
   describe('blobs', () => {
-    it('are tracked on takedown event', async () => {
+    it('are tracked on takedown event', async ({ network, sc }) => {
+      const modClient = network.ozone.getModClient()
       const post = sc.posts[sc.dids.carol][0]
       assert(post.images.length > 1)
       await modClient.emitEvent({
@@ -574,7 +737,11 @@ describe('moderation-events', () => {
       })
     })
 
-    it("are tracked on reverse-takedown event even if they aren't specified", async () => {
+    it("are tracked on reverse-takedown event even if they aren't specified", async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
       const post = sc.posts[sc.dids.carol][0]
       await modClient.emitEvent({
         event: {
@@ -597,34 +764,70 @@ describe('moderation-events', () => {
         subjectBlobCids: [post.images[0].image.ref.toString()],
       })
     })
+
+    it('returns account and record takedowns and reversals across pages', async ({
+      network,
+      sc,
+    }) => {
+      const modClient = network.ozone.getModClient()
+      const subject = {
+        $type: 'com.atproto.admin.defs#repoRef',
+        did: sc.dids.carol,
+      }
+      await modClient.emitEvent({
+        event: {
+          $type: 'tools.ozone.moderation.defs#modEventTakedown',
+          durationInHours: 24,
+        },
+        subject,
+      })
+      await modClient.emitEvent({
+        event: { $type: 'tools.ozone.moderation.defs#modEventReverseTakedown' },
+        subject,
+      })
+
+      const types = [
+        'tools.ozone.moderation.defs#modEventTakedown',
+        'tools.ozone.moderation.defs#modEventReverseTakedown',
+      ]
+      const account = await modClient.queryEvents({
+        subject: sc.dids.carol,
+        types,
+      })
+      expect(account.events).toHaveLength(2)
+      expect(
+        account.events.every((event) =>
+          ComAtprotoAdminDefs.isRepoRef(event.subject),
+        ),
+      ).toBe(true)
+      expect(account.events.map((event) => event.event.$type)).toEqual(
+        expect.arrayContaining(types),
+      )
+
+      const events: typeof account.events = []
+      let cursor: string | undefined
+      do {
+        const page = await modClient.queryEvents({
+          subject: sc.dids.carol,
+          includeAllUserRecords: true,
+          types,
+          limit: 1,
+          cursor,
+        })
+        events.push(...page.events)
+        cursor = page.cursor
+      } while (cursor)
+      expect(events).toHaveLength(4)
+      expect(new Set(events.map((event) => event.id)).size).toBe(4)
+      expect(
+        events.filter((event) => ComAtprotoRepoStrongRef.isMain(event.subject)),
+      ).toHaveLength(2)
+    })
   })
 
   describe('email event', () => {
-    let sendMailOriginal
-    const mailCatcher = new EventEmitter()
-    const getMailFrom = async (
-      promise,
-    ): Promise<{ to: string; subject: string; from: string }> => {
-      const result = await Promise.all([once(mailCatcher, 'mail'), promise])
-      return result[0][0]
-    }
-
-    beforeAll(() => {
-      const mailer = network.pds.ctx.moderationMailer
-      // Catch emails for use in tests
-      sendMailOriginal = mailer.transporter.sendMail
-      mailer.transporter.sendMail = async (opts) => {
-        const result = await sendMailOriginal.call(mailer.transporter, opts)
-        mailCatcher.emit('mail', opts)
-        return result
-      }
-    })
-
-    afterAll(() => {
-      network.pds.ctx.moderationMailer.transporter.sendMail = sendMailOriginal
-    })
-
-    it('sends email via pds.', async () => {
+    it('sends email via pds.', async ({ network, sc, getMailFrom }) => {
+      const modClient = network.ozone.getModClient()
       const mail = await getMailFrom(
         modClient.emitEvent({
           event: {

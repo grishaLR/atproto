@@ -1,15 +1,15 @@
 import {
   InvalidRequestError,
   MethodNotImplementedError,
-  Server,
+  type Server,
 } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
-import { assertLexPlatform, lexPlatformToProtoPlatform } from './util'
+import { assertLexPlatform, lexPlatformToProtoPlatform } from './util.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.notification.registerPush, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardWriteService(),
     handler: async ({ auth, input }) => {
       if (!ctx.courierClient) {
         throw new MethodNotImplementedError(

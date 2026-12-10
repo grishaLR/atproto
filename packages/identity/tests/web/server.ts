@@ -1,8 +1,9 @@
-import http from 'node:http'
+import { once } from 'node:events'
+import type http from 'node:http'
 import cors from 'cors'
 import express, { Router, json } from 'express'
-import { DidDocument } from '../../src'
-import { DidWebDb } from './db'
+import type { DidDocument } from '../../src/index.js'
+import type { DidWebDb } from './db.js'
 
 const DOC_PATH = '/.well-known/did.json'
 
@@ -44,7 +45,7 @@ const idToPath = (id: string): string => {
   return path
 }
 
-export class DidWebServer {
+export class DidWebServer implements AsyncDisposable {
   port: number
   private _db: DidWebDb
   _app: express.Application
@@ -56,7 +57,7 @@ export class DidWebServer {
     this.port = port
   }
 
-  static create(db: DidWebDb, port: number): DidWebServer {
+  static async create(db: DidWebDb, port: number): Promise<DidWebServer> {
     const app = express()
 
     app.use(cors())
@@ -69,6 +70,7 @@ export class DidWebServer {
 
     const server = new DidWebServer(app, db, port)
     server._httpServer = app.listen(port)
+    await once(server._httpServer, 'listening')
     return server
   }
 
@@ -93,13 +95,11 @@ export class DidWebServer {
     await this._db.del(path)
   }
 
-  close(): Promise<void> {
-    return new Promise((resolve) => {
-      if (this._httpServer) {
-        this._httpServer.close(() => resolve())
-      } else {
-        resolve()
-      }
-    })
+  async close(): Promise<void> {
+    await this._httpServer?.[Symbol.asyncDispose]()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
   }
 }

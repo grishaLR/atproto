@@ -1,11 +1,12 @@
-import { AppContext } from '../../context'
-import { Server } from '../../lexicon'
-import { viewHistoricalStats } from '../../report/views'
+import { ForbiddenError, type Server } from '@atproto/xrpc-server'
+import type { AppContext } from '../../context.js'
+import { tools } from '../../lexicons/index.js'
+import { viewHistoricalStats } from '../../report/views.js'
 
 export default function (server: Server, ctx: AppContext) {
-  server.tools.ozone.report.getHistoricalStats({
+  server.add(tools.ozone.report.getHistoricalStats, {
     auth: ctx.authVerifier.modOrAdminToken,
-    handler: async ({ params }) => {
+    handler: async ({ params, auth }) => {
       const {
         queueId,
         moderatorDid,
@@ -15,6 +16,10 @@ export default function (server: Server, ctx: AppContext) {
         limit,
         cursor,
       } = params
+
+      if (moderatorDid && !auth.credentials.isAdmin) {
+        throw new ForbiddenError('Unauthorized')
+      }
 
       const reportStatsService = ctx.reportStatsService(ctx.db)
       const result = await reportStatsService.getHistoricalStats({

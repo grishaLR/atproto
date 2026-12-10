@@ -1,12 +1,12 @@
-import { DatetimeString } from '@atproto/syntax'
-import { Server, UpstreamFailureError } from '@atproto/xrpc-server'
-import { AppContext } from '../../../../context'
+import type { DatetimeString } from '@atproto/syntax'
+import { type Server, UpstreamFailureError } from '@atproto/xrpc-server'
+import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
-import { ActorInfo } from '../../../../proto/bsky_pb'
+import type { ActorInfo } from '../../../../proto/bsky_pb.js'
 
 export default function (server: Server, ctx: AppContext) {
   server.add(app.bsky.unspecced.getAgeAssuranceState, {
-    auth: ctx.authVerifier.standard,
+    auth: ctx.authVerifier.standardRead(),
     handler: async ({ auth }) => {
       const viewer = auth.credentials.iss
       const actorInfo = await getAgeVerificationState(ctx, viewer)

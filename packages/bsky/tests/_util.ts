@@ -1,12 +1,14 @@
-import { Server } from 'node:http'
-import { AddressInfo } from 'node:net'
-import { type Express } from 'express'
+import { once } from 'node:events'
+import { type RequestListener, createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { createHttpTerminator } from 'http-terminator'
+import { expect } from 'vitest'
 import {
-  $Typed,
+  type $Typed,
   AppBskyEmbedRecord,
   AppBskyEmbedRecordWithMedia,
   AppBskyFeedDefs,
-  AppBskyFeedGetPostThread,
+  type AppBskyFeedGetPostThread,
   AppBskyLabelerDefs,
   lexToJson,
 } from '@atproto/api'
@@ -264,45 +266,15 @@ export const stripViewerFromLabeler = (
   return stripViewer(labeler)
 }
 
-export async function startServer(app: Express) {
-  return new Promise<{
-    origin: string
-    server: Server
-    stop: () => Promise<void>
-  }>((resolve, reject) => {
-    const onListen = () => {
-      const port = (server.address() as AddressInfo).port
-      resolve({
-        server,
-        origin: `http://localhost:${port}`,
-        stop: () => stopServer(server),
-      })
-      cleanup()
-    }
-    const onError = (err: Error) => {
-      reject(err)
-      cleanup()
-    }
-    const cleanup = () => {
-      server.removeListener('listening', onListen)
-      server.removeListener('error', onError)
-    }
-
-    const server = app
-      .listen(0)
-      .once('listening', onListen)
-      .once('error', onError)
-  })
-}
-
-export async function stopServer(server: Server) {
-  return new Promise<void>((resolve, reject) => {
-    server.close((err) => {
-      if (err) {
-        reject(err)
-      } else {
-        resolve()
-      }
-    })
-  })
+export async function startServer(
+  listener: RequestListener,
+): Promise<AsyncDisposable & { port: number }> {
+  await using stack = new AsyncDisposableStack()
+  const server = createServer(listener)
+  const terminator = createHttpTerminator({ server })
+  stack.defer(() => terminator.terminate())
+  await once(server.listen(0), 'listening')
+  const { port } = server.address() as AddressInfo
+  const resources = stack.move()
+  return { port, [Symbol.asyncDispose]: () => resources.disposeAsync() }
 }
