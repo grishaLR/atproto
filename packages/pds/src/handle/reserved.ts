@@ -275,7 +275,7 @@ const commonlyReserved = [
   'gadget',
   'gadgets',
   'game',
-  'games',
+  // protoimsg: 'games' unreserved so games.protoimsg.app can be a handle
   'gears',
   'general',
   'geographic',

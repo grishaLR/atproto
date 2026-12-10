@@ -231,21 +231,18 @@ export class RecordReader {
   // Ensures that we don't end-up with duplicate likes, reposts, and follows from race conditions.
 
   async getBacklinkConflicts(uri: AtUri, record: LexMap): Promise<AtUri[]> {
-    const conflicts: AtUri[] = []
-
-    for (const backlink of getBacklinks(uri, record)) {
-      const backlinks = await this.getRecordBacklinks({
-        collection: uri.collection,
-        path: backlink.path,
-        linkTo: backlink.linkTo,
-      })
-
-      for (const { rkey } of backlinks) {
-        conflicts.push(AtUri.make(uri.hostname, uri.collection, rkey))
-      }
-    }
-
-    return conflicts
+    const results = await Promise.all(
+      getBacklinks(uri, record).map((backlink) =>
+        this.getRecordBacklinks({
+          collection: uri.collection,
+          path: backlink.path,
+          linkTo: backlink.linkTo,
+        }),
+      ),
+    )
+    return results
+      .flat()
+      .map(({ rkey }) => AtUri.make(uri.hostname, uri.collection, rkey))
   }
 
   async listExistingBlocks(): Promise<CidSet> {
