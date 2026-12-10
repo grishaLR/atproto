@@ -1,3 +1,23 @@
+# AT Protocol Reference Implementation (TypeScript) — protoimsg fork
+
+> [!IMPORTANT]
+> **This is an unofficial fork.** The upstream repository is [bluesky-social/atproto](https://github.com/bluesky-social/atproto). This fork is maintained by the [protoimsg](https://protoimsg.app) project and is not affiliated with or endorsed by Bluesky.
+
+## What changed in this fork
+
+This fork tracks `@atproto/pds` releases and changes only `packages/pds/`:
+
+- **Landing page**: the root `/` route shows the protoimsg banner (`packages/pds/banner.txt`).
+- **`games` handle**: removed from the reserved handles so `games.protoimsg.app` can exist.
+
+The PDS image is built from this fork by [grishaLR/pds](https://github.com/grishaLR/pds).
+
+---
+
+*Everything below is from the original upstream README.*
+
+---
+
 # AT Protocol Reference Implementation (TypeScript)
 
 Welcome friends!
